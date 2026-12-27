@@ -1,0 +1,119 @@
+"""Zero-dependency pure-Python 3.12+ port of Coverlet coverage analysis & .NET/C# project graph."""
+
+from __future__ import annotations
+
+from py_coverlet.analyzer import analyze_repository
+from py_coverlet.csharp import parse_csharp_file
+from py_coverlet.discovery import discover_runsettings, discover_test_results
+from py_coverlet.filters import (
+    apply_settings,
+    evaluate_thresholds,
+    matches_coverlet_filter,
+    matches_file_glob,
+    parse_coverlet_filter,
+)
+from py_coverlet.merge import merge_reports
+from py_coverlet.models import (
+    DEFAULT_EXCLUDE_BY_ATTRIBUTE,
+    BranchPoint,
+    ClassCoverage,
+    CoverageMode,
+    CoverageReport,
+    CoverageSummary,
+    CoverletSettings,
+    CSharpFileAnalysis,
+    CSharpProjectInfo,
+    FileCoverage,
+    FileSurfaceKind,
+    MethodCoverage,
+    ModuleCoverage,
+    ReachabilityKind,
+    RepositoryAnalysis,
+    TestLinkRecord,
+    ThresholdFailure,
+    ThresholdMetric,
+    ThresholdResult,
+    ThresholdStat,
+)
+from py_coverlet.parsers import (
+    detect_coverage_format,
+    parse_cobertura,
+    parse_cobertura_xml,
+    parse_coverage_file,
+    parse_coverlet_json,
+    parse_coverlet_json_text,
+    parse_lcov,
+    parse_lcov_text,
+    parse_opencover,
+    parse_opencover_xml,
+    parse_runsettings,
+    parse_runsettings_xml,
+)
+from py_coverlet.paths import normalize_coverage_path
+from py_coverlet.project import (
+    discover_dotnet_projects,
+    parse_csproj,
+    parse_solution_projects,
+)
+from py_coverlet.serializers import (
+    format_summary_table,
+    to_cobertura_xml,
+    to_enaible_json,
+)
+from py_coverlet.xml_safety import UnsafeXmlError
+
+__version__ = "0.1.0"
+
+__all__ = [
+    "DEFAULT_EXCLUDE_BY_ATTRIBUTE",
+    "BranchPoint",
+    "CSharpFileAnalysis",
+    "CSharpProjectInfo",
+    "ClassCoverage",
+    "CoverageMode",
+    "CoverageReport",
+    "CoverageSummary",
+    "CoverletSettings",
+    "FileCoverage",
+    "FileSurfaceKind",
+    "MethodCoverage",
+    "ModuleCoverage",
+    "ReachabilityKind",
+    "RepositoryAnalysis",
+    "TestLinkRecord",
+    "ThresholdFailure",
+    "ThresholdMetric",
+    "ThresholdResult",
+    "ThresholdStat",
+    "UnsafeXmlError",
+    "__version__",
+    "analyze_repository",
+    "apply_settings",
+    "detect_coverage_format",
+    "discover_dotnet_projects",
+    "discover_runsettings",
+    "discover_test_results",
+    "evaluate_thresholds",
+    "format_summary_table",
+    "matches_coverlet_filter",
+    "matches_file_glob",
+    "merge_reports",
+    "normalize_coverage_path",
+    "parse_cobertura",
+    "parse_cobertura_xml",
+    "parse_coverage_file",
+    "parse_coverlet_filter",
+    "parse_coverlet_json",
+    "parse_coverlet_json_text",
+    "parse_csharp_file",
+    "parse_csproj",
+    "parse_lcov",
+    "parse_lcov_text",
+    "parse_opencover",
+    "parse_opencover_xml",
+    "parse_runsettings",
+    "parse_runsettings_xml",
+    "parse_solution_projects",
+    "to_cobertura_xml",
+    "to_enaible_json",
+]

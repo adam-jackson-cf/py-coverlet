@@ -1,0 +1,106 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "py-coverlet"
+dynamic = ["version"]
+description = "Zero-dependency pure-Python 3.12+ port of Coverlet coverage analysis, filtering, and .NET/C# project graph resolution"
+readme = { file = "README.md", content-type = "text/markdown" }
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.12"
+authors = [{ name = "Adam Jackson", email = "adam.jackson@createfuture.com" }]
+maintainers = [{ name = "Adam Jackson", email = "adam.jackson@createfuture.com" }]
+keywords = [
+    "coverlet",
+    "coverage",
+    "cobertura",
+    "opencover",
+    "lcov",
+    "dotnet",
+    "csharp",
+    "runsettings",
+    "code-coverage",
+    "testing",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.scripts]
+py-coverlet = "py_coverlet.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/adam-jackson-cf/py-coverlet"
+Repository = "https://github.com/adam-jackson-cf/py-coverlet"
+Issues = "https://github.com/adam-jackson-cf/py-coverlet/issues"
+Changelog = "https://github.com/adam-jackson-cf/py-coverlet/blob/main/CHANGELOG.md"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.14.0",
+    "pytest>=8.3.0",
+    "ruff>=0.9.0",
+    "twine>=6.1.0",
+]
+
+[tool.hatch.version]
+path = "src/py_coverlet/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/py_coverlet"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/py_coverlet",
+    "/tests",
+    "/docs",
+    "/checks",
+    "/LICENSE",
+    "/THIRD_PARTY_NOTICES.md",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/SECURITY.md",
+    "/pyproject.toml",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["py_coverlet", "tests"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+warn_unused_ignores = true
+packages = ["py_coverlet"]
+mypy_path = "src"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "live_oracle: live differential parity tests invoking dotnet test with real Coverlet",
+    "corpus: structural parity tests running against the local 7-repo .NET corpus",
+]

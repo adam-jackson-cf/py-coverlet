@@ -1,0 +1,29 @@
+SF:/github/workspace/sample-repo/Lib/Calculator.cs
+FN:6,System.String SampleLib.Calculator::get_Name()
+FNDA:1,System.String SampleLib.Calculator::get_Name()
+DA:7,1
+FN:9,System.Int32 SampleLib.Calculator::Classify(System.Int32,System.Boolean)
+FNDA:2,System.Int32 SampleLib.Calculator::Classify(System.Int32,System.Boolean)
+DA:10,2
+DA:11,2
+DA:12,1
+DA:13,1
+DA:15,1
+DA:16,0
+DA:17,0
+DA:19,1
+DA:20,2
+BRDA:11,10,0,1
+BRDA:11,10,1,1
+BRDA:15,25,0,0
+BRDA:15,25,1,1
+FN:27,System.Int32 SampleLib.UnusedHelper::NeverCalled(System.Int32)
+FNDA:0,System.Int32 SampleLib.UnusedHelper::NeverCalled(System.Int32)
+DA:28,0
+LF:11
+LH:8
+BRF:4
+BRH:3
+FNF:3
+FNH:2
+end_of_record
