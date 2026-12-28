@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 import xml.etree.ElementTree as ET
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Literal
@@ -19,6 +21,8 @@ from py_coverlet.xml_safety import (
 )
 
 DEFAULT_MAX_PROJECT_BYTES: int = 2 * 1024 * 1024  # 2 MiB cap for .sln/.slnx/.csproj/.props
+PropsAllowFilter = Callable[[Path], bool] | Collection[Path | str]
+_SOLUTION_PROJECT_EXTENSIONS: tuple[str, ...] = (".csproj", ".fsproj", ".vbproj")
 
 _SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -41,9 +45,18 @@ _SKIP_DIRS: frozenset[str] = frozenset(
     }
 )
 _SLN_PROJECT_RE = re.compile(
-    r'Project\("[^"]+"\)\s*=\s*"[^"]+"\s*,\s*"([^"]+\.csproj)"\s*,',
+    r'Project\("[^"]+"\)\s*=\s*"[^"]+"\s*,\s*"([^"]+\.(?:csproj|fsproj|vbproj))"\s*,\s*"([^"]+)"',
     re.IGNORECASE,
 )
+_SLN_PROJ_CFG_SECTION_RE = re.compile(
+    r"GlobalSection\(ProjectConfigurationPlatforms\)\s*=\s*postSolution([\s\S]*?)EndGlobalSection",
+    re.IGNORECASE,
+)
+_SLN_PROJ_CFG_LINE_RE = re.compile(
+    r"^\s*(\{?[^}.\s]+\}?)\.([^.|=]+)\|([^.=]+)\.(ActiveCfg|Build\.0)\s*=",
+    re.IGNORECASE | re.MULTILINE,
+)
+_TFM_SELF_REF_RE = re.compile(r"\$\(\s*TargetFrameworks?\s*\)", re.IGNORECASE)
 
 _TEST_PACKAGES: dict[str, str] = {
     "xunit": "xunit",
@@ -144,13 +157,186 @@ def _is_test_project_name(proj_name: str) -> bool:
 
 
 @dataclass
+class _TfmDirective:
+    tokens: tuple[str, ...]
+    appends_existing: bool
+    is_conditional: bool
+
+
+@dataclass
 class _InheritedProps:
     root_namespace: str | None = None
     implicit_usings: bool | None = None
     usings: tuple[str, ...] = ()
     target_frameworks: tuple[str, ...] = ()
+    tfm_directives: tuple[_TfmDirective, ...] = ()
     is_test_project: bool | None = None
     package_references: tuple[str, ...] = ()
+
+
+def _parse_tfm_value(raw: str, *, is_conditional: bool) -> _TfmDirective | None:
+    appends = bool(_TFM_SELF_REF_RE.search(raw))
+    literals: list[str] = []
+    for item in raw.split(";"):
+        cleaned = item.strip()
+        if cleaned and "$(" not in cleaned and cleaned not in literals:
+            literals.append(cleaned)
+    if not literals:
+        return None
+    return _TfmDirective(
+        tokens=tuple(literals),
+        appends_existing=appends,
+        is_conditional=is_conditional,
+    )
+
+
+def _apply_file_tfm_directives(
+    inherited_tfs: list[str],
+    directives: tuple[_TfmDirective, ...],
+) -> list[str]:
+    """Apply one file's `<TargetFramework(s)>` directives onto inherited TFMs using MSBuild semantics.
+
+    A child file's literal `<TargetFramework>` / `<TargetFrameworks>` declaration overrides
+    inherited TFMs from parent `Directory.Build.props` unless it explicitly references
+    `$(TargetFramework)` / `$(TargetFrameworks)`.
+    """
+    if not directives:
+        return list(inherited_tfs)
+
+    current = list(inherited_tfs)
+    file_has_overridden_parent = False
+
+    for directive in directives:
+        if directive.appends_existing:
+            for tok in directive.tokens:
+                if tok not in current:
+                    current.append(tok)
+        elif not file_has_overridden_parent or not directive.is_conditional:
+            # First literal TFM in this file overrides inherited TFMs; any subsequent
+            # unconditional literal TFM in the same file also replaces per MSBuild order.
+            current = list(directive.tokens)
+            file_has_overridden_parent = True
+        else:
+            # Subsequent conditional literal TFM branch in the same file unions possible TFMs.
+            for tok in directive.tokens:
+                if tok not in current:
+                    current.append(tok)
+
+    return current
+
+
+def _extract_tfm_directives(root: ET.Element) -> tuple[_TfmDirective, ...]:
+    """Walk XML tree collecting `<TargetFramework>` / `<TargetFrameworks>` with condition context."""
+    directives: list[_TfmDirective] = []
+
+    def _walk(elem: ET.Element, parent_conditional: bool) -> None:
+        tag = local_tag(elem.tag)
+        is_cond = parent_conditional or bool(elem.attrib.get("Condition", "").strip())
+        if tag in {"TargetFramework", "TargetFrameworks"}:
+            val = (elem.text or "").strip()
+            if val:
+                parsed = _parse_tfm_value(val, is_conditional=is_cond)
+                if parsed is not None:
+                    directives.append(parsed)
+            return
+        for child in elem:
+            _walk(child, is_cond)
+
+    _walk(root, False)
+    return tuple(directives)
+
+
+def _slnx_solution_matches(pattern: str, config: str, platform: str) -> bool:
+    """Match a `.slnx` `<Build Solution="cfg|plat" />` wildcard pattern against `(config, platform)`."""
+    cleaned = pattern.strip()
+    if not cleaned or cleaned == "*" or cleaned == "*|*":
+        return True
+    if "|" in cleaned:
+        cfg_pat, plat_pat = cleaned.split("|", 1)
+    else:
+        cfg_pat, plat_pat = cleaned, "*"
+    cfg_pat = cfg_pat.strip() or "*"
+    plat_pat = plat_pat.strip() or "*"
+    return fnmatch.fnmatchcase(config.lower(), cfg_pat.lower()) and fnmatch.fnmatchcase(
+        platform.lower(), plat_pat.lower()
+    )
+
+
+def _slnx_project_is_built(
+    proj_el: ET.Element,
+    eval_configs: tuple[str, ...],
+    eval_platforms: tuple[str, ...],
+) -> bool:
+    """Evaluate `<Build ... Project="false|true" />` children for a `.slnx` `<Project>`."""
+    build_rules: list[tuple[str, bool]] = []
+    for child in proj_el:
+        if local_tag(child.tag) != "Build":
+            continue
+        proj_attr = child.attrib.get("Project", "").strip().lower()
+        if proj_attr not in {"true", "false"}:
+            continue
+        sol_pat = child.attrib.get("Solution", "*|*").strip() or "*|*"
+        build_rules.append((sol_pat, proj_attr == "true"))
+
+    if not build_rules:
+        return True
+
+    for cfg in eval_configs:
+        for plat in eval_platforms:
+            built = True
+            for sol_pat, flag in build_rules:
+                if _slnx_solution_matches(sol_pat, cfg, plat):
+                    built = flag
+            if built:
+                return True
+    return False
+
+
+def _sln_build_skip_maps(
+    text: str,
+) -> tuple[dict[str, set[tuple[str, str]]], dict[str, set[tuple[str, str]]]]:
+    """Parse `.sln` `ProjectConfigurationPlatforms` into `(active_cfgs, build_cfgs)` by GUID."""
+    active_cfgs: dict[str, set[tuple[str, str]]] = {}
+    build_cfgs: dict[str, set[tuple[str, str]]] = {}
+    for sec in _SLN_PROJ_CFG_SECTION_RE.finditer(text):
+        body = sec.group(1)
+        for m in _SLN_PROJ_CFG_LINE_RE.finditer(body):
+            guid = m.group(1).strip().strip("{}").upper()
+            cfg = m.group(2).strip()
+            plat = m.group(3).strip()
+            kind = m.group(4).strip().lower()
+            pair = (cfg, plat)
+            if kind == "activecfg":
+                active_cfgs.setdefault(guid, set()).add(pair)
+            elif kind == "build.0":
+                build_cfgs.setdefault(guid, set()).add(pair)
+    return active_cfgs, build_cfgs
+
+
+def _sln_project_is_built(
+    guid: str,
+    active_cfgs: dict[str, set[tuple[str, str]]],
+    build_cfgs: dict[str, set[tuple[str, str]]],
+    *,
+    configuration: str | None,
+    platform: str | None,
+) -> bool:
+    norm_guid = guid.strip().strip("{}").upper()
+    if norm_guid not in active_cfgs and norm_guid not in build_cfgs:
+        # Project not mentioned in ProjectConfigurationPlatforms -> built by default.
+        return True
+    built_pairs = build_cfgs.get(norm_guid, set())
+    if not built_pairs:
+        # Listed in ProjectConfigurationPlatforms (ActiveCfg) with zero Build.0 entries -> skipped.
+        return False
+    if configuration is None and platform is None:
+        return True
+    for cfg, plat in built_pairs:
+        cfg_ok = configuration is None or cfg.lower() == configuration.lower()
+        plat_ok = platform is None or plat.lower() == platform.lower()
+        if cfg_ok and plat_ok:
+            return True
+    return False
 
 
 def parse_solution_projects(
@@ -158,8 +344,16 @@ def parse_solution_projects(
     repo_root: Path,
     *,
     max_bytes: int = DEFAULT_MAX_PROJECT_BYTES,
+    include_non_built: bool = False,
+    configuration: str | None = None,
+    platform: str | None = None,
 ) -> list[str]:
-    """Parse `.sln` or `.slnx` file (with `utf-8-sig`) and return repo-relative `.csproj` paths."""
+    """Parse `.sln` or `.slnx` (UTF-8 BOM safe, symlink-contained) and return built `.csproj`/`.fsproj`/`.vbproj` paths.
+
+    Honors `.slnx` `<Build Project="false" />` (including `Solution="cfg|plat"` wildcards
+    such as `Solution="*|Any CPU"`) and `.sln` `ProjectConfigurationPlatforms` build-skip
+    directives unless `include_non_built=True`.
+    """
     resolved_root = repo_root.resolve()
     if not _is_contained_file(solution_path, resolved_root):
         raise ValueError(
@@ -176,17 +370,59 @@ def parse_solution_projects(
             )
         except ValueError:
             return []
+
+        declared_configs: list[str] = []
+        declared_platforms: list[str] = []
+        for elem in root.iter():
+            tag = local_tag(elem.tag)
+            if tag in {"BuildType", "BuildConfiguration"}:
+                name = elem.attrib.get("Name", "").strip()
+                if name and name not in declared_configs:
+                    declared_configs.append(name)
+            elif tag == "Platform":
+                name = elem.attrib.get("Name", "").strip()
+                if name and name not in declared_platforms:
+                    declared_platforms.append(name)
+
+        configs_tuple = tuple(declared_configs) if declared_configs else ("Debug", "Release")
+        platforms_tuple = tuple(declared_platforms) if declared_platforms else ("Any CPU",)
+
+        eval_configs: tuple[str, ...] = (
+            (configuration,) if configuration is not None else configs_tuple
+        )
+        eval_platforms: tuple[str, ...]
+        if platform is not None:
+            eval_platforms = (platform,)
+        else:
+            any_cpu = next((p for p in platforms_tuple if p.lower() == "any cpu"), None)
+            eval_platforms = (any_cpu,) if any_cpu is not None else platforms_tuple
+
         for elem in root.iter():
             if local_tag(elem.tag) == "Project":
                 raw = elem.attrib.get("Path", "").strip()
-                if raw.lower().endswith(".csproj"):
-                    rel = _resolve_relative_csproj(sol_dir, raw, resolved_root)
-                    if rel:
-                        results.append(rel)
+                if not raw.lower().endswith(_SOLUTION_PROJECT_EXTENSIONS):
+                    continue
+                if not include_non_built and not _slnx_project_is_built(
+                    elem, eval_configs, eval_platforms
+                ):
+                    continue
+                rel = _resolve_relative_csproj(sol_dir, raw, resolved_root)
+                if rel:
+                    results.append(rel)
     else:
         text = read_text_utf8_sig(solution_path, max_bytes=max_bytes)
+        active_cfgs, build_cfgs = _sln_build_skip_maps(text)
         for match in _SLN_PROJECT_RE.finditer(text):
             raw = match.group(1).strip()
+            guid = match.group(2).strip()
+            if not include_non_built and not _sln_project_is_built(
+                guid,
+                active_cfgs,
+                build_cfgs,
+                configuration=configuration,
+                platform=platform,
+            ):
+                continue
             rel = _resolve_relative_csproj(sol_dir, raw, resolved_root)
             if rel:
                 results.append(rel)
@@ -228,7 +464,6 @@ def _extract_msbuild_xml_props(
     root_ns: str | None = None
     implicit_usings: bool | None = None
     is_test_proj: bool | None = None
-    tfs: list[str] = []
     usings: list[str] = []
     removed_usings: set[str] = set()
     pkgs: list[str] = []
@@ -250,11 +485,6 @@ def _extract_msbuild_xml_props(
                 is_test_proj = True
             elif low == "false":
                 is_test_proj = False
-        elif tag in {"TargetFramework", "TargetFrameworks"} and val:
-            for item in val.split(";"):
-                cleaned = item.strip()
-                if cleaned and "$(" not in cleaned and cleaned not in tfs:
-                    tfs.append(cleaned)
         elif tag == "Using":
             inc = elem.attrib.get("Include", "").strip()
             rem = elem.attrib.get("Remove", "").strip()
@@ -269,21 +499,52 @@ def _extract_msbuild_xml_props(
             if inc and "$(" not in inc:
                 pkgs.append(inc)
 
+    tfm_directives = _extract_tfm_directives(root)
+    tfs = _apply_file_tfm_directives([], tfm_directives)
     kept_usings = tuple(dict.fromkeys(u for u in usings if u not in removed_usings))
     return _InheritedProps(
         root_namespace=root_ns,
         implicit_usings=implicit_usings,
         usings=kept_usings,
         target_frameworks=tuple(tfs),
+        tfm_directives=tfm_directives,
         is_test_project=is_test_proj,
         package_references=tuple(dict.fromkeys(pkgs)),
     )
+
+
+def _is_props_allowed(
+    prop_file: Path,
+    root_resolved: Path,
+    allowed_props_files: PropsAllowFilter | None,
+) -> bool:
+    if allowed_props_files is None:
+        return True
+    if callable(allowed_props_files):
+        return bool(allowed_props_files(prop_file))
+    resolved = prop_file.resolve()
+    try:
+        rel_posix = resolved.relative_to(root_resolved).as_posix()
+    except ValueError:
+        rel_posix = ""
+    for item in allowed_props_files:
+        if isinstance(item, Path):
+            if item == prop_file or item.resolve() == resolved:
+                return True
+        else:
+            norm = to_posix_separators(str(item))
+            if norm == rel_posix or norm == resolved.as_posix():
+                return True
+    return False
 
 
 def _collect_inherited_props(
     proj_dir: Path,
     repo_root: Path,
     props_cache: dict[Path, _InheritedProps],
+    *,
+    allowed_props_files: PropsAllowFilter | None = None,
+    max_bytes: int = DEFAULT_MAX_PROJECT_BYTES,
 ) -> _InheritedProps:
     """Walk from `repo_root` down to `proj_dir` accumulating `Directory.Build.props`."""
     chain: list[Path] = []
@@ -291,7 +552,9 @@ def _collect_inherited_props(
     root_resolved = repo_root.resolve()
     while True:
         candidate = curr / "Directory.Build.props"
-        if _is_contained_file(candidate, root_resolved):
+        if _is_contained_file(candidate, root_resolved) and _is_props_allowed(
+            candidate, root_resolved, allowed_props_files
+        ):
             chain.append(candidate)
         if curr == root_resolved or curr.parent == curr:
             break
@@ -307,7 +570,9 @@ def _collect_inherited_props(
 
     for prop_file in chain:
         if prop_file not in props_cache:
-            props_cache[prop_file] = _extract_msbuild_xml_props(prop_file)
+            props_cache[prop_file] = _extract_msbuild_xml_props(
+                prop_file, max_bytes=max_bytes
+            )
         p = props_cache[prop_file]
         if p.root_namespace is not None:
             merged_root_ns = p.root_namespace
@@ -318,9 +583,7 @@ def _collect_inherited_props(
         for u in p.usings:
             if u not in merged_usings:
                 merged_usings.append(u)
-        for tf in p.target_frameworks:
-            if tf not in merged_tfs:
-                merged_tfs.append(tf)
+        merged_tfs = _apply_file_tfm_directives(merged_tfs, p.tfm_directives)
         for pkg in p.package_references:
             if pkg not in merged_pkgs:
                 merged_pkgs.append(pkg)
@@ -396,8 +659,16 @@ def parse_csproj(
     *,
     props_cache: dict[Path, _InheritedProps] | None = None,
     max_bytes: int = DEFAULT_MAX_PROJECT_BYTES,
+    load_props: bool = True,
+    allowed_props_files: PropsAllowFilter | None = None,
 ) -> CSharpProjectInfo:
-    """Parse a `.csproj` file (UTF-8 BOM safe, symlink-contained, bounded read) with `Directory.Build.props`."""
+    """Parse a `.csproj` file (UTF-8 BOM safe, symlink-contained, bounded read) with `Directory.Build.props`.
+
+    Child `<TargetFramework>` / `<TargetFrameworks>` declarations override inherited TFM(s)
+    from `Directory.Build.props` per MSBuild semantics unless `$(TargetFramework)` /
+    `$(TargetFrameworks)` is explicitly referenced. Pass `load_props=False` or an
+    `allowed_props_files` predicate/collection to control `Directory.Build.props` loading.
+    """
     cache = props_cache if props_cache is not None else {}
     resolved_root = repo_root.resolve()
     if not _is_contained_file(csproj_path, resolved_root):
@@ -410,7 +681,17 @@ def parse_csproj(
     if rel_dir == ".":
         rel_dir = ""
 
-    inherited = _collect_inherited_props(resolved_proj.parent, resolved_root, cache)
+    inherited = (
+        _collect_inherited_props(
+            resolved_proj.parent,
+            resolved_root,
+            cache,
+            allowed_props_files=allowed_props_files,
+            max_bytes=max_bytes,
+        )
+        if load_props
+        else _InheritedProps()
+    )
 
     proj_name = resolved_proj.stem
     assembly_name = proj_name
@@ -419,7 +700,6 @@ def parse_csproj(
     is_test_project = inherited.is_test_project
     usings: list[str] = list(inherited.usings)
     removed_usings: set[str] = set()
-    tfs: list[str] = list(inherited.target_frameworks)
     pkgs: list[str] = list(inherited.package_references)
     proj_refs: list[str] = []
 
@@ -452,11 +732,6 @@ def parse_csproj(
                 is_test_project = True
             elif low == "false":
                 is_test_project = False
-        elif tag in {"TargetFramework", "TargetFrameworks"} and val:
-            for item in val.split(";"):
-                cleaned = item.strip()
-                if cleaned and "$(" not in cleaned and cleaned not in tfs:
-                    tfs.append(cleaned)
         elif tag == "Using":
             inc = elem.attrib.get("Include", "").strip()
             rem = elem.attrib.get("Remove", "").strip()
@@ -478,6 +753,9 @@ def parse_csproj(
                 )
                 if resolved_ref and resolved_ref not in proj_refs:
                     proj_refs.append(resolved_ref)
+
+    child_tfm_directives = _extract_tfm_directives(root)
+    tfs = _apply_file_tfm_directives(list(inherited.target_frameworks), child_tfm_directives)
 
     kept_usings = tuple(dict.fromkeys(u for u in usings if u not in removed_usings))
     effective_root_ns = (
@@ -514,6 +792,8 @@ def discover_dotnet_projects(
     repo_root: Path,
     *,
     max_bytes: int = DEFAULT_MAX_PROJECT_BYTES,
+    load_props: bool = True,
+    allowed_props_files: PropsAllowFilter | None = None,
 ) -> tuple[tuple[str, ...], tuple[CSharpProjectInfo, ...]]:
     """Discover all `.sln`/`.slnx` solutions and `.csproj` projects inside `repo_root`.
 
@@ -547,7 +827,14 @@ def discover_dotnet_projects(
 
     props_cache: dict[Path, _InheritedProps] = {}
     projects = [
-        parse_csproj(p, resolved_root, props_cache=props_cache, max_bytes=max_bytes)
+        parse_csproj(
+            p,
+            resolved_root,
+            props_cache=props_cache,
+            max_bytes=max_bytes,
+            load_props=load_props,
+            allowed_props_files=allowed_props_files,
+        )
         for p in sorted(csproj_paths)
     ]
     return tuple(sorted(solutions)), tuple(projects)

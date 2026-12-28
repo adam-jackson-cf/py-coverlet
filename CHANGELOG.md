@@ -5,6 +5,17 @@ All notable changes to `py-coverlet` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-28
+
+### Added
+- **Props loading hooks on `parse_csproj` & `discover_dotnet_projects`:** Added `load_props: bool = True` and `allowed_props_files` (predicate callback or path collection) so callers with custom exclusion/boundary policies control which `Directory.Build.props` files are loaded.
+- **Complete `.sln` / `.slnx` project & build-skip support in `parse_solution_projects`:** Included `.fsproj` and `.vbproj` alongside `.csproj`, honored `.slnx` `<Build Project="false"/>` directives (including `Solution="*|Any CPU"` and configuration/platform wildcard matching) and `.sln` `ProjectConfigurationPlatforms` build-skip directives, with optional `include_non_built`, `configuration`, and `platform` parameters.
+- Exported `PropsAllowFilter` and `strip_csharp_comments_and_strings`.
+
+### Fixed
+- **MSBuild TFM override semantics:** Child `.csproj` (and nested `Directory.Build.props`) `<TargetFramework>` / `<TargetFrameworks>` declarations now override inherited TFMs instead of appending, while still appending when `$(TargetFramework)` / `$(TargetFrameworks)` is explicitly referenced.
+- **Comment & string literal stripping in `compute_csharp_reachability`:** Stripped C# line/block comments and string literals from `test_sources` and cached test identifiers before matching production symbols so commented-out code or string literals never produce false reachability links.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

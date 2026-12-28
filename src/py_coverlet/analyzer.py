@@ -13,6 +13,7 @@ from py_coverlet.csharp import (
     DEFAULT_MAX_SOURCE_BYTES,
     parse_csharp_file,
     parse_csharp_source,
+    strip_csharp_comments_and_strings,
 )
 from py_coverlet.discovery import discover_runsettings, discover_test_results
 from py_coverlet.merge import merge_reports
@@ -258,7 +259,10 @@ def compute_csharp_reachability(
             raw_test_text = inline_test_texts[tf.path]
 
         if raw_test_text is not None:
-            test_idents = set(_IDENT_RE.findall(raw_test_text))
+            stripped_test_text = strip_csharp_comments_and_strings(
+                raw_test_text.lstrip("\ufeff")
+            )
+            test_idents = set(_IDENT_RE.findall(stripped_test_text))
         elif tf.referenced_identifiers:
             test_idents = set(tf.referenced_identifiers)
         else:

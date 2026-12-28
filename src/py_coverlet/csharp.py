@@ -86,7 +86,8 @@ _TEST_METHOD_ATTRS: frozenset[str] = frozenset(
 )
 
 
-def _strip_comments_and_strings(text: str) -> str:
+def strip_csharp_comments_and_strings(text: str) -> str:
+    """Strip C# line/block comments and regular/verbatim/raw/char string literals safely."""
     def _replace(match: re.Match[str]) -> str:
         token = match.group(0)
         if token.startswith("//"):
@@ -95,6 +96,9 @@ def _strip_comments_and_strings(text: str) -> str:
         return "\n" * token.count("\n")
 
     return _CS_COMMENT_OR_STRING_RE.sub(_replace, text)
+
+
+_strip_comments_and_strings = strip_csharp_comments_and_strings
 
 
 def _normalize_attr_short(raw: str) -> str:
@@ -336,10 +340,11 @@ def parse_csharp_source(
     non_blank_lines = sum(1 for line in raw_text.splitlines() if line.strip())
     test_signals = _detect_test_signals(raw_text, attrs_lower)
 
-    # Extract identifiers once for test files so in-memory reachability needs no second read.
+    # Extract identifiers from comment/string-stripped C# code so comments and literals
+    # never produce false reachability links.
     referenced_identifiers: tuple[str, ...] = ()
     if surface_kind in {"test", "sample_test"}:
-        referenced_identifiers = tuple(sorted(set(_IDENT_RE.findall(raw_text))))
+        referenced_identifiers = tuple(sorted(set(_IDENT_RE.findall(cleaned))))
 
     return CSharpFileAnalysis(
         path=norm_rel,

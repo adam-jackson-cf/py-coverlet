@@ -7,6 +7,7 @@ from py_coverlet.csharp import (
     DEFAULT_MAX_SOURCE_BYTES,
     parse_csharp_file,
     parse_csharp_source,
+    strip_csharp_comments_and_strings,
 )
 from py_coverlet.discovery import discover_runsettings, discover_test_results
 from py_coverlet.filters import (
@@ -55,6 +56,7 @@ from py_coverlet.parsers import (
 )
 from py_coverlet.paths import normalize_coverage_path
 from py_coverlet.project import (
+    PropsAllowFilter,
     discover_dotnet_projects,
     parse_csproj,
     parse_solution_projects,
@@ -66,7 +68,7 @@ from py_coverlet.serializers import (
 )
 from py_coverlet.xml_safety import UnsafeXmlError
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "DEFAULT_EXCLUDE_BY_ATTRIBUTE",
@@ -83,6 +85,7 @@ __all__ = [
     "FileSurfaceKind",
     "MethodCoverage",
     "ModuleCoverage",
+    "PropsAllowFilter",
     "ReachabilityKind",
     "RepositoryAnalysis",
     "TestLinkRecord",
@@ -121,6 +124,7 @@ __all__ = [
     "parse_runsettings",
     "parse_runsettings_xml",
     "parse_solution_projects",
+    "strip_csharp_comments_and_strings",
     "to_cobertura_xml",
     "to_enaible_json",
 ]
