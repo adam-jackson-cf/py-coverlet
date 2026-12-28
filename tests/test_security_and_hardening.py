@@ -9,7 +9,11 @@ from unittest.mock import patch
 import pytest
 
 from py_coverlet import (
+    CSharpProjectInfo,
     UnsafeXmlError,
+    analyze_repository,
+    compute_csharp_reachability,
+    discover_dotnet_projects,
     discover_runsettings,
     discover_test_results,
     normalize_coverage_path,
@@ -17,12 +21,17 @@ from py_coverlet import (
     parse_cobertura_xml,
     parse_coverage_file,
     parse_coverlet_json_text,
+    parse_csharp_file,
+    parse_csharp_source,
+    parse_csproj,
     parse_lcov_text,
     parse_opencover,
     parse_opencover_xml,
     parse_runsettings,
     parse_runsettings_xml,
+    parse_solution_projects,
 )
+from py_coverlet.project import _classify_project_role
 from py_coverlet.xml_safety import _parse_with_hardened_expat, parse_xml_bytes
 
 
@@ -417,3 +426,240 @@ def test_discover_skips_symlinked_artifacts_and_symlinked_dirs(tmp_path: Path) -
     discovered = discover_test_results(repo)
     assert discovered == [real_cob.resolve()]
     assert discover_runsettings(repo) == []
+
+
+def test_symlink_containment_and_bounded_reads_in_project_and_repo_discovery(
+    tmp_path: Path,
+) -> None:
+    """Rejects symlinked dirs/files outside `repo_root` and enforces bounded C# reads."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_csproj = outside / "Secret.csproj"
+    outside_csproj.write_text(
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>',
+        encoding="utf-8",
+    )
+    outside_cs = outside / "Secret.cs"
+    outside_cs.write_text(
+        "namespace Secret;\npublic class Secret { public int Leak() => 1; }\n",
+        encoding="utf-8",
+    )
+    outside_sln = outside / "Secret.slnx"
+    outside_sln.write_text("<Solution/>", encoding="utf-8")
+    outside_props = outside / "Directory.Build.props"
+    outside_props.write_text(
+        "<Project><PropertyGroup><RootNamespace>LeakedNs</RootNamespace></PropertyGroup></Project>",
+        encoding="utf-8",
+    )
+
+    repo = tmp_path / "repo"
+    (repo / "src" / "App").mkdir(parents=True)
+    real_csproj = repo / "src" / "App" / "App.csproj"
+    real_csproj.write_text(
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>',
+        encoding="utf-8",
+    )
+    real_cs = repo / "src" / "App" / "Widget.cs"
+    real_cs.write_text(
+        "namespace App;\npublic class Widget { public int Run() => 42; }\n",
+        encoding="utf-8",
+    )
+
+    # Plant symlinks pointing outside repo_root (dir, .csproj, .cs, .slnx, Directory.Build.props)
+    (repo / "linked_dir").symlink_to(outside, target_is_directory=True)
+    (repo / "src" / "App" / "Linked.csproj").symlink_to(outside_csproj)
+    (repo / "src" / "App" / "Linked.cs").symlink_to(outside_cs)
+    (repo / "Linked.slnx").symlink_to(outside_sln)
+    (repo / "Directory.Build.props").symlink_to(outside_props)
+
+    solutions, projects = discover_dotnet_projects(repo)
+    assert solutions == ()
+    assert [p.path for p in projects] == ["src/App/App.csproj"]
+    assert projects[0].root_namespace == "App"  # symlinked Directory.Build.props ignored!
+
+    report = analyze_repository(repo)
+    assert report.repository_analysis is not None
+    assert [f.path for f in report.repository_analysis.files] == ["src/App/Widget.cs"]
+
+    # Direct API calls reject symlinks / paths outside repo_root
+    with pytest.raises(ValueError, match=r"outside repository root|symlinked"):
+        parse_csharp_file(repo / "src" / "App" / "Linked.cs", repo)
+    with pytest.raises(ValueError, match="outside repository root"):
+        parse_csharp_file(outside_cs, repo)
+    with pytest.raises(ValueError, match="outside repository root"):
+        parse_csproj(repo / "src" / "App" / "Linked.csproj", repo)
+    with pytest.raises(ValueError, match="outside repository root"):
+        parse_solution_projects(repo / "Linked.slnx", repo)
+
+    # Bounded read cap truncates oversized C# file without reading past max_bytes
+    big_cs = repo / "src" / "App" / "Big.cs"
+    big_cs.write_text(
+        "namespace App;\npublic class EarlyType { public int A() => 1; }\n"
+        + ("// pad\n" * 1000)
+        + "public class LateType { public int B() => 2; }\n",
+        encoding="utf-8",
+    )
+    bounded = parse_csharp_file(big_cs, repo, max_bytes=128)
+    assert "EarlyType" in bounded.declared_types
+    assert "LateType" not in bounded.declared_types
+
+
+def test_in_memory_parse_csharp_source_and_compute_csharp_reachability() -> None:
+    """`parse_csharp_source` and `compute_csharp_reachability` operate 100% in memory."""
+    core_proj = CSharpProjectInfo(
+        path="src/Core/Core.csproj",
+        directory="src/Core",
+        name="Core",
+        assembly_name="Core",
+        root_namespace="DemoCore",
+        root_namespace_overridden=True,
+        target_frameworks=("net10.0",),
+        implicit_usings=True,
+        project_usings=(),
+        project_references=(),
+        package_references=(),
+        role="production",
+    )
+    test_proj = CSharpProjectInfo(
+        path="tests/Core.Tests/Core.Tests.csproj",
+        directory="tests/Core.Tests",
+        name="Core.Tests",
+        assembly_name="Core.Tests",
+        root_namespace="DemoCore.Tests",
+        root_namespace_overridden=False,
+        target_frameworks=("net10.0",),
+        implicit_usings=True,
+        project_usings=(),
+        project_references=("src/Core/Core.csproj",),
+        package_references=("xunit",),
+        role="test",
+        test_frameworks=("xunit",),
+    )
+
+    # 1. Pre-parsed CSharpFileAnalysis inputs (including UTF-8 BOM prefix, zero disk I/O)
+    prod_main = parse_csharp_source(
+        "\ufeffnamespace DemoCore;\npublic partial class SqlMapper { public int Query() => 1; }\n",
+        "src/Core/SqlMapper.cs",
+        project=core_proj,
+    )
+    prod_partial = parse_csharp_source(
+        "namespace DemoCore;\npublic partial class SqlMapper { public int QueryAsync() => 2; }\n",
+        "src/Core/SqlMapper.Async.cs",
+        project=core_proj,
+    )
+    prod_attr = parse_csharp_source(
+        "namespace DemoCore.Attributes;\npublic class JsonPropertyAttribute : System.Attribute { public JsonPropertyAttribute(string s) {} }\n",
+        "src/Core/JsonPropertyAttribute.cs",
+        project=core_proj,
+    )
+    prod_boilerplate = parse_csharp_source(
+        "global using System;\n",
+        "src/Core/GlobalUsings.cs",
+        project=core_proj,
+    )
+    test_file = parse_csharp_source(
+        "\ufeffnamespace DemoCore.Tests.Attributes;\n"
+        "public class MapperTests {\n"
+        "  [JsonProperty(\"id\")] public int Id { get; set; }\n"
+        "  [Fact] public void Works() { var m = new SqlMapper(); m.Query(); }\n"
+        "}\n",
+        "tests/Core.Tests/MapperTests.cs",
+        project=test_proj,
+    )
+
+    assert prod_main.has_utf8_bom is True
+    assert prod_partial.is_partial_dotted is True
+    assert test_file.has_utf8_bom is True
+
+    links = compute_csharp_reachability(
+        [prod_main, prod_partial, prod_attr, prod_boilerplate],
+        [test_file],
+        projects=[core_proj, test_proj],
+    )
+    linked_prod = {link.production_path for link in links}
+    assert linked_prod == {
+        "src/Core/SqlMapper.cs",
+        "src/Core/SqlMapper.Async.cs",
+        "src/Core/JsonPropertyAttribute.cs",
+    }
+    assert all(link.reachability == "direct" for link in links)
+
+    # 2. Mapping[str, str] convenience inputs (also 100% in memory)
+    links_from_map = compute_csharp_reachability(
+        {
+            "src/Core/SqlMapper.cs": "namespace DemoCore;\npublic class SqlMapper { public int Q() => 1; }\n",
+        },
+        {
+            "tests/Core.Tests/SqlMapperTests.cs": "namespace DemoCore.Tests;\npublic class SqlMapperTests { [Fact] public void T() { new SqlMapper().Q(); } }\n",
+        },
+        projects=[core_proj, test_proj],
+    )
+    assert len(links_from_map) == 1
+    assert links_from_map[0].production_path == "src/Core/SqlMapper.cs"
+    assert links_from_map[0].reachability == "direct"
+
+
+@pytest.mark.parametrize(
+    "proj_name",
+    [
+        "Contests",
+        "MyApp.Contests",
+        "Protests",
+        "MyApp.Protests",
+        "Attests",
+        "MyApp.Attests",
+        "Detests",
+        "MyApp.Detests",
+        "Latest",
+        "MyApp.Latest",
+    ],
+)
+def test_project_role_guards_english_words_ending_in_tests_or_test(proj_name: str) -> None:
+    """English words like Contests/Protests/Attests/Detests/Latest stay production without test signals."""
+    role, _ = _classify_project_role(
+        rel_path=f"src/{proj_name}/{proj_name}.csproj",
+        proj_name=proj_name,
+        is_test_project=None,
+        packages=(),
+    )
+    assert role == "production"
+
+    # Explicit IsTestProject=true or test package still overrides to test
+    role_explicit, _ = _classify_project_role(
+        rel_path=f"src/{proj_name}/{proj_name}.csproj",
+        proj_name=proj_name,
+        is_test_project=True,
+        packages=(),
+    )
+    assert role_explicit == "test"
+
+    role_pkg, _ = _classify_project_role(
+        rel_path=f"src/{proj_name}/{proj_name}.csproj",
+        proj_name=proj_name,
+        is_test_project=None,
+        packages=("xunit",),
+    )
+    assert role_pkg == "test"
+
+
+@pytest.mark.parametrize(
+    "proj_name",
+    [
+        "MyApp.Tests",
+        "MyApp.Test",
+        "MyApp.UnitTests",
+        "OrderTests",
+        "UnitTests",
+        "MyApp_tests",
+        "MediatR.DependencyInjectionTests",
+    ],
+)
+def test_project_role_still_recognizes_genuine_test_project_names(proj_name: str) -> None:
+    role, _ = _classify_project_role(
+        rel_path=f"src/{proj_name}/{proj_name}.csproj",
+        proj_name=proj_name,
+        is_test_project=None,
+        packages=(),
+    )
+    assert role == "test"
+

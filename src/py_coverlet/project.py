@@ -11,7 +11,14 @@ from typing import Literal
 
 from py_coverlet.models import CSharpProjectInfo
 from py_coverlet.paths import to_posix_separators
-from py_coverlet.xml_safety import local_tag, parse_xml_string, read_text_utf8_sig
+from py_coverlet.xml_safety import (
+    local_tag,
+    parse_xml_bytes,
+    read_bounded_bytes,
+    read_text_utf8_sig,
+)
+
+DEFAULT_MAX_PROJECT_BYTES: int = 2 * 1024 * 1024  # 2 MiB cap for .sln/.slnx/.csproj/.props
 
 _SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -73,6 +80,69 @@ _SAMPLE_DIR_NAMES: frozenset[str] = frozenset({"sample", "samples", "example", "
 _TOOL_DIR_NAMES: frozenset[str] = frozenset({"tools", "tool", "build"})
 
 
+_NON_TEST_ENGLISH_WORDS: frozenset[str] = frozenset(
+    {
+        "attest",
+        "attests",
+        "brightest",
+        "contest",
+        "contests",
+        "cutest",
+        "detest",
+        "detests",
+        "fastest",
+        "greatest",
+        "hottest",
+        "latest",
+        "politest",
+        "protest",
+        "protests",
+        "shortest",
+        "smallest",
+        "smartest",
+        "strongest",
+        "sweetest",
+    }
+)
+_PASCAL_TEST_SUFFIX_RE = re.compile(r"(?:^|[._-]|[a-z0-9])Tests?$")
+_SEP_TEST_SUFFIX_RE = re.compile(
+    r"(?:^|[._-])(?:tests?|unittests?|integrationtests?|functionaltests?|aspiretests?|e2etests?)$",
+    re.IGNORECASE,
+)
+
+
+def _is_contained_file(path: Path, resolved_root: Path) -> bool:
+    """Return True iff `path` is a non-symlink regular file strictly inside `resolved_root`."""
+    try:
+        if path.is_symlink():
+            return False
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return False
+    return resolved.is_file() and resolved.is_relative_to(resolved_root)
+
+
+def _is_contained_dir(path: Path, resolved_root: Path) -> bool:
+    """Return True iff `path` is a non-symlink directory strictly inside `resolved_root`."""
+    try:
+        if path.is_symlink():
+            return False
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return False
+    return resolved.is_dir() and resolved.is_relative_to(resolved_root)
+
+
+def _is_test_project_name(proj_name: str) -> bool:
+    """Match .NET test project naming while rejecting English words like Contests/Protests/Latest."""
+    last_token = re.split(r"[._-]+", proj_name)[-1].lower()
+    if last_token in _NON_TEST_ENGLISH_WORDS:
+        return False
+    return bool(
+        _SEP_TEST_SUFFIX_RE.search(proj_name) or _PASCAL_TEST_SUFFIX_RE.search(proj_name)
+    )
+
+
 @dataclass
 class _InheritedProps:
     root_namespace: str | None = None
@@ -83,28 +153,41 @@ class _InheritedProps:
     package_references: tuple[str, ...] = ()
 
 
-def parse_solution_projects(solution_path: Path, repo_root: Path) -> list[str]:
+def parse_solution_projects(
+    solution_path: Path,
+    repo_root: Path,
+    *,
+    max_bytes: int = DEFAULT_MAX_PROJECT_BYTES,
+) -> list[str]:
     """Parse `.sln` or `.slnx` file (with `utf-8-sig`) and return repo-relative `.csproj` paths."""
-    text = read_text_utf8_sig(solution_path)
-    sol_dir = solution_path.parent
+    resolved_root = repo_root.resolve()
+    if not _is_contained_file(solution_path, resolved_root):
+        raise ValueError(
+            f"Refusing to read solution outside repository root: {solution_path}"
+        )
+    sol_dir = solution_path.resolve().parent
     results: list[str] = []
 
     if solution_path.suffix.lower() == ".slnx":
         try:
-            root = parse_xml_string(text, source=str(solution_path))
+            root = parse_xml_bytes(
+                read_bounded_bytes(solution_path, max_bytes=max_bytes),
+                source=str(solution_path),
+            )
         except ValueError:
             return []
         for elem in root.iter():
             if local_tag(elem.tag) == "Project":
                 raw = elem.attrib.get("Path", "").strip()
                 if raw.lower().endswith(".csproj"):
-                    rel = _resolve_relative_csproj(sol_dir, raw, repo_root)
+                    rel = _resolve_relative_csproj(sol_dir, raw, resolved_root)
                     if rel:
                         results.append(rel)
     else:
+        text = read_text_utf8_sig(solution_path, max_bytes=max_bytes)
         for match in _SLN_PROJECT_RE.finditer(text):
             raw = match.group(1).strip()
-            rel = _resolve_relative_csproj(sol_dir, raw, repo_root)
+            rel = _resolve_relative_csproj(sol_dir, raw, resolved_root)
             if rel:
                 results.append(rel)
 
@@ -115,19 +198,31 @@ def _resolve_relative_csproj(base_dir: Path, raw_ref: str, repo_root: Path) -> s
     posix = to_posix_separators(raw_ref)
     if not posix or "$(" in posix:
         return None
-    candidate = (base_dir / PurePosixPath(posix)).resolve()
+    resolved_root = repo_root.resolve()
+    candidate = base_dir / PurePosixPath(posix)
+    if candidate.is_symlink():
+        return None
     try:
-        return candidate.relative_to(repo_root.resolve()).as_posix()
-    except ValueError:
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(resolved_root):
+            return None
+        return resolved.relative_to(resolved_root).as_posix()
+    except (OSError, ValueError):
         return None
 
 
-def _extract_msbuild_xml_props(xml_path: Path) -> _InheritedProps:
+def _extract_msbuild_xml_props(
+    xml_path: Path,
+    *,
+    max_bytes: int = DEFAULT_MAX_PROJECT_BYTES,
+) -> _InheritedProps:
     """Extract key properties/usings from a `Directory.Build.props` or `.csproj` file."""
-    text = read_text_utf8_sig(xml_path)
     try:
-        root = parse_xml_string(text, source=str(xml_path))
-    except ValueError:
+        root = parse_xml_bytes(
+            read_bounded_bytes(xml_path, max_bytes=max_bytes),
+            source=str(xml_path),
+        )
+    except (OSError, ValueError):
         return _InheritedProps()
 
     root_ns: str | None = None
@@ -196,7 +291,7 @@ def _collect_inherited_props(
     root_resolved = repo_root.resolve()
     while True:
         candidate = curr / "Directory.Build.props"
-        if candidate.is_file():
+        if _is_contained_file(candidate, root_resolved):
             chain.append(candidate)
         if curr == root_resolved or curr.parent == curr:
             break
@@ -272,21 +367,9 @@ def _classify_project_role(
             "mstest",
         }
     )
-    has_test_path_or_name = (
-        any(seg in _TEST_DIR_NAMES for seg in parts)
-        or name_low.endswith(
-            (
-                ".tests",
-                ".test",
-                ".unittests",
-                ".integrationtests",
-                ".functionaltests",
-                ".aspiretests",
-                ".e2etests",
-                "tests",
-            )
-        )
-    )
+    has_test_path_or_name = any(
+        seg in _TEST_DIR_NAMES for seg in parts
+    ) or _is_test_project_name(proj_name)
 
     if is_test_project is True:
         return "test", tuple(test_frameworks)
@@ -312,11 +395,16 @@ def parse_csproj(
     repo_root: Path,
     *,
     props_cache: dict[Path, _InheritedProps] | None = None,
+    max_bytes: int = DEFAULT_MAX_PROJECT_BYTES,
 ) -> CSharpProjectInfo:
-    """Parse a `.csproj` file (UTF-8 BOM safe) with `Directory.Build.props` inheritance."""
+    """Parse a `.csproj` file (UTF-8 BOM safe, symlink-contained, bounded read) with `Directory.Build.props`."""
     cache = props_cache if props_cache is not None else {}
     resolved_root = repo_root.resolve()
-    resolved_proj = csproj_path.resolve()
+    if not _is_contained_file(csproj_path, resolved_root):
+        raise ValueError(
+            f"Refusing to read project file outside repository root: {csproj_path}"
+        )
+    resolved_proj = csproj_path.resolve(strict=True)
     rel_path = resolved_proj.relative_to(resolved_root).as_posix()
     rel_dir = resolved_proj.parent.relative_to(resolved_root).as_posix()
     if rel_dir == ".":
@@ -324,7 +412,6 @@ def parse_csproj(
 
     inherited = _collect_inherited_props(resolved_proj.parent, resolved_root, cache)
 
-    text = read_text_utf8_sig(resolved_proj)
     proj_name = resolved_proj.stem
     assembly_name = proj_name
     explicit_root_ns: str | None = None
@@ -337,8 +424,11 @@ def parse_csproj(
     proj_refs: list[str] = []
 
     try:
-        root = parse_xml_string(text, source=str(resolved_proj))
-    except ValueError:
+        root = parse_xml_bytes(
+            read_bounded_bytes(resolved_proj, max_bytes=max_bytes),
+            source=str(resolved_proj),
+        )
+    except (OSError, ValueError):
         root = ET.Element("Project")
 
     for elem in root.iter():
@@ -422,31 +512,42 @@ def parse_csproj(
 
 def discover_dotnet_projects(
     repo_root: Path,
+    *,
+    max_bytes: int = DEFAULT_MAX_PROJECT_BYTES,
 ) -> tuple[tuple[str, ...], tuple[CSharpProjectInfo, ...]]:
-    """Discover all `.sln`/`.slnx` solutions and `.csproj` projects in a repository."""
+    """Discover all `.sln`/`.slnx` solutions and `.csproj` projects inside `repo_root`.
+
+    Skips symlinked directories and any files resolving outside `repo_root`.
+    """
     resolved_root = repo_root.resolve()
     solutions: list[str] = []
     csproj_paths: list[Path] = []
 
-    for dirpath, dirnames, filenames in os.walk(resolved_root):
+    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+        current = Path(dirpath)
         dirnames[:] = sorted(
             d
             for d in dirnames
             if d not in _SKIP_DIRS
             and d.lower() not in _SKIP_DIRS
             and not d.startswith(".repo-")
+            and _is_contained_dir(current / d, resolved_root)
         )
-        current = Path(dirpath)
         for fname in sorted(filenames):
             low = fname.lower()
+            if not low.endswith((".sln", ".slnx", ".csproj")):
+                continue
+            fpath = current / fname
+            if not _is_contained_file(fpath, resolved_root):
+                continue
             if low.endswith((".sln", ".slnx")):
-                solutions.append((current / fname).relative_to(resolved_root).as_posix())
+                solutions.append(fpath.resolve(strict=True).relative_to(resolved_root).as_posix())
             elif low.endswith(".csproj"):
-                csproj_paths.append(current / fname)
+                csproj_paths.append(fpath)
 
     props_cache: dict[Path, _InheritedProps] = {}
     projects = [
-        parse_csproj(p, resolved_root, props_cache=props_cache)
+        parse_csproj(p, resolved_root, props_cache=props_cache, max_bytes=max_bytes)
         for p in sorted(csproj_paths)
     ]
     return tuple(sorted(solutions)), tuple(projects)

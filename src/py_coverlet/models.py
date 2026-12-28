@@ -379,6 +379,7 @@ class CSharpFileAnalysis:
     base_partial_stem: str | None
     non_blank_lines: int
     test_signals: tuple[str, ...] = ()
+    referenced_identifiers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -5,10 +5,15 @@ from __future__ import annotations
 import os
 import re
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 
-from py_coverlet.csharp import BOILERPLATE_FILENAMES, parse_csharp_file
+from py_coverlet.csharp import (
+    BOILERPLATE_FILENAMES,
+    DEFAULT_MAX_SOURCE_BYTES,
+    parse_csharp_file,
+    parse_csharp_source,
+)
 from py_coverlet.discovery import discover_runsettings, discover_test_results
 from py_coverlet.merge import merge_reports
 from py_coverlet.models import (
@@ -20,7 +25,11 @@ from py_coverlet.models import (
     TestLinkRecord,
 )
 from py_coverlet.parsers import parse_coverage_file, parse_runsettings
-from py_coverlet.project import discover_dotnet_projects
+from py_coverlet.project import (
+    _is_contained_dir,
+    _is_contained_file,
+    discover_dotnet_projects,
+)
 
 _SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -153,19 +162,55 @@ def _build_symbol_keys(file_info: CSharpFileAnalysis) -> set[str]:
     return keys
 
 
-def _link_tests_to_production(
-    repo_root: Path,
-    projects: tuple[CSharpProjectInfo, ...],
-    files: tuple[CSharpFileAnalysis, ...],
+def _coerce_analysis_inputs(
+    items: Sequence[CSharpFileAnalysis] | Mapping[str, str],
+    projects_by_dir: list[tuple[str, CSharpProjectInfo]],
+) -> tuple[list[CSharpFileAnalysis], dict[str, str]]:
+    if isinstance(items, Mapping):
+        parsed: list[CSharpFileAnalysis] = []
+        texts: dict[str, str] = {}
+        for rel_path, source_text in sorted(items.items()):
+            owner = _find_owning_project(rel_path, projects_by_dir)
+            analysis = parse_csharp_source(source_text, rel_path, project=owner)
+            parsed.append(analysis)
+            texts[analysis.path] = source_text
+        return parsed, texts
+    return list(items), {}
+
+
+def compute_csharp_reachability(
+    prod_files: Sequence[CSharpFileAnalysis] | Mapping[str, str],
+    test_files: Sequence[CSharpFileAnalysis] | Mapping[str, str],
+    *,
+    projects: Sequence[CSharpProjectInfo] = (),
+    test_sources: Mapping[str, str] | None = None,
+    global_usings: Mapping[str | None, Iterable[str]] | None = None,
 ) -> tuple[TestLinkRecord, ...]:
-    """Link C# test files to production C# files with zero arbitrary `[:12]` caps."""
+    """Compute C# static test-to-production reachability completely in memory (zero disk I/O).
+
+    Accepts either pre-parsed `Sequence[CSharpFileAnalysis]` (from `parse_csharp_source`)
+    or `{rel_path: source_text}` mappings for `prod_files` and `test_files`.
+    Applies project references, explicit/global usings, enclosing `.Tests.` namespace
+    visibility, dotted partial matching, and `[Attribute]` suffix resolution without
+    arbitrary link caps.
+    """
+    projects_by_dir = sorted(
+        [(p.directory, p) for p in projects],
+        key=lambda item: (-len(item[0]), item[0]),
+    )
+    prod_list, _ = _coerce_analysis_inputs(prod_files, projects_by_dir)
+    test_list, inline_test_texts = _coerce_analysis_inputs(test_files, projects_by_dir)
+
     proj_by_path: dict[str, CSharpProjectInfo] = {p.path: p for p in projects}
 
-    # Collect project-wide global usings (from `GlobalUsings.cs` and `<Using Include>`).
+    # Collect project-wide global usings from projects, caller overrides, and parsed files.
     project_global_usings: dict[str | None, set[str]] = defaultdict(set)
     for proj in projects:
         project_global_usings[proj.path].update(proj.project_usings)
-    for f in files:
+    if global_usings is not None:
+        for proj_key, usings_iter in global_usings.items():
+            project_global_usings[proj_key].update(usings_iter)
+    for f in (*prod_list, *test_list):
         if f.global_usings:
             project_global_usings[f.project_path].update(f.global_usings)
 
@@ -184,54 +229,41 @@ def _link_tests_to_production(
                 stack.extend(target.project_references)
         proj_ref_closure[proj.path] = visited
 
-    # Index production files (executable + sample_source kept separate so sample tests
-    # link cleanly to sample sources, and regular tests link to executable production files!).
-    prod_files = [f for f in files if f.surface_kind == "executable"]
-    sample_prod_files = [f for f in files if f.surface_kind == "sample_source"]
-    test_files = [f for f in files if f.surface_kind in {"test", "sample_test"}]
-
-    def _index_targets(
-        targets: list[CSharpFileAnalysis],
-    ) -> tuple[
-        dict[str, list[CSharpFileAnalysis]],
-        dict[str | None, list[CSharpFileAnalysis]],
-        dict[str, set[str]],
-    ]:
-        by_ns: dict[str, list[CSharpFileAnalysis]] = defaultdict(list)
-        by_proj: dict[str | None, list[CSharpFileAnalysis]] = defaultdict(list)
-        sym_by_path: dict[str, set[str]] = {}
-        for pf in targets:
-            by_proj[pf.project_path].append(pf)
-            eff_namespaces = set(pf.namespaces)
-            if not eff_namespaces and pf.root_namespace:
-                eff_namespaces.add(pf.root_namespace)
-            for ns in eff_namespaces:
-                by_ns[ns].append(pf)
-            sym_by_path[pf.path] = _build_symbol_keys(pf)
-        return by_ns, by_proj, sym_by_path
-
-    prod_by_ns, prod_by_proj, prod_syms = _index_targets(prod_files)
-    sample_by_ns, sample_by_proj, sample_syms = _index_targets(sample_prod_files)
+    # Index production targets (excluding boilerplate files).
+    target_by_ns: dict[str, list[CSharpFileAnalysis]] = defaultdict(list)
+    target_by_proj: dict[str | None, list[CSharpFileAnalysis]] = defaultdict(list)
+    target_syms: dict[str, set[str]] = {}
+    for pf in prod_list:
+        if PurePosixPath(pf.path).name.lower() in BOILERPLATE_FILENAMES:
+            continue
+        target_by_proj[pf.project_path].append(pf)
+        eff_namespaces = set(pf.namespaces)
+        if not eff_namespaces and pf.root_namespace:
+            eff_namespaces.add(pf.root_namespace)
+        for ns in eff_namespaces:
+            target_by_ns[ns].append(pf)
+        target_syms[pf.path] = _build_symbol_keys(pf)
 
     links: list[TestLinkRecord] = []
 
-    for tf in test_files:
+    for tf in test_list:
         if PurePosixPath(tf.path).name.lower() in BOILERPLATE_FILENAMES:
             continue
 
-        is_sample_test = tf.surface_kind == "sample_test"
-        target_by_ns = sample_by_ns if is_sample_test else prod_by_ns
-        target_by_proj = sample_by_proj if is_sample_test else prod_by_proj
-        target_syms = sample_syms if is_sample_test else prod_syms
+        # Resolve test identifiers from caller-supplied text or cached analysis identifiers.
+        raw_test_text: str | None = None
+        if test_sources is not None and tf.path in test_sources:
+            raw_test_text = test_sources[tf.path]
+        elif tf.path in inline_test_texts:
+            raw_test_text = inline_test_texts[tf.path]
 
-        # Read test source identifiers (UTF-8 BOM safe!) for exact symbol matching.
-        try:
-            test_text = (repo_root / tf.path).read_text(
-                encoding="utf-8-sig", errors="replace"
-            )
-        except OSError:
-            test_text = ""
-        test_idents = set(_IDENT_RE.findall(test_text))
+        if raw_test_text is not None:
+            test_idents = set(_IDENT_RE.findall(raw_test_text))
+        elif tf.referenced_identifiers:
+            test_idents = set(tf.referenced_identifiers)
+        else:
+            # Fallback to attributes & declared type names when analysis had no cached identifiers.
+            test_idents = set(tf.attributes) | set(tf.declared_types)
 
         # Build visible namespaces for this test file:
         # 1) Explicit `using` directives in file
@@ -269,10 +301,6 @@ def _link_tests_to_production(
         namespace_matched: list[CSharpFileAnalysis] = []
 
         for pf_path, (pf, source_kind) in candidates_by_path.items():
-            # Never match boilerplate production files!
-            if PurePosixPath(pf_path).name.lower() in BOILERPLATE_FILENAMES:
-                continue
-
             syms = target_syms.get(pf_path, set())
             hit_syms = sorted(syms & test_idents)
             stem_hit = bool(
@@ -304,8 +332,7 @@ def _link_tests_to_production(
 
         # If a test file matched no specific symbol directly (e.g., DI container /
         # WebApplicationFactory / Activator.CreateInstance / namespace-wide facade),
-        # record namespace-level reachability for its visible namespaces so we never
-        # silently drop facade/DI suites.
+        # record namespace-level reachability for its visible namespaces.
         if not direct_matched and namespace_matched:
             for pf in namespace_matched:
                 links.append(
@@ -321,15 +348,50 @@ def _link_tests_to_production(
     return tuple(links)
 
 
+def _link_tests_to_production(
+    projects: tuple[CSharpProjectInfo, ...],
+    files: tuple[CSharpFileAnalysis, ...],
+) -> tuple[TestLinkRecord, ...]:
+    """Partition primary vs sample C# trees and compute static reachability in memory."""
+    project_global_usings: dict[str | None, set[str]] = defaultdict(set)
+    for f in files:
+        if f.global_usings:
+            project_global_usings[f.project_path].update(f.global_usings)
+
+    prod_files = [f for f in files if f.surface_kind == "executable"]
+    test_files = [f for f in files if f.surface_kind == "test"]
+    sample_prod_files = [f for f in files if f.surface_kind == "sample_source"]
+    sample_test_files = [f for f in files if f.surface_kind == "sample_test"]
+
+    primary_links = compute_csharp_reachability(
+        prod_files,
+        test_files,
+        projects=projects,
+        global_usings=project_global_usings,
+    )
+    sample_links = compute_csharp_reachability(
+        sample_prod_files,
+        sample_test_files,
+        projects=projects,
+        global_usings=project_global_usings,
+    )
+    combined = sorted(
+        (*primary_links, *sample_links),
+        key=lambda r: (r.test_path, r.production_path, r.reachability),
+    )
+    return tuple(combined)
+
+
 def analyze_repository(
     repo_root: Path | str,
     *,
     artifacts: Sequence[Path | str] | None = None,
     runsettings: Path | str | None = None,
+    max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES,
 ) -> CoverageReport:
     """Analyze a .NET/C# repository combining real Coverlet runtime coverage & C# project graph.
 
-    Enforces strict epistemic separation:
+    Enforces symlink containment, bounded file reads, and strict epistemic separation:
     - Reports runtime coverage `%` (`mode="runtime"`) ONLY from real coverage artifacts.
     - When no runtime artifacts are present, returns `mode="unmeasured"` with full
       `repository_analysis` (never fabricates fake percentages from static link counts).
@@ -358,7 +420,7 @@ def analyze_repository(
                 settings = parsed
                 break
 
-    # 2. Discover .sln / .slnx / .csproj project graph
+    # 2. Discover .sln / .slnx / .csproj project graph (symlink-contained & bounded)
     solutions, projects = discover_dotnet_projects(root)
     # Sort longest directory prefix first so nested projects claim their files first.
     projects_by_dir = sorted(
@@ -366,32 +428,42 @@ def analyze_repository(
         key=lambda item: (-len(item[0]), item[0]),
     )
 
-    # 3. Walk C# source files & polyglot test files
+    # 3. Walk C# source files & polyglot test files (symlink-contained & bounded)
     cs_files: list[CSharpFileAnalysis] = []
     polyglot_tests: list[str] = []
     known_repo_files: set[str] = set()
 
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
         dirnames[:] = sorted(
             d
             for d in dirnames
             if d not in _SKIP_DIRS
             and d.lower() not in _SKIP_DIRS
             and not d.startswith(".repo-")
+            and _is_contained_dir(current / d, root)
         )
-        current = Path(dirpath)
         for fname in sorted(filenames):
             fpath = current / fname
-            rel = fpath.relative_to(root).as_posix()
+            if not _is_contained_file(fpath, root):
+                continue
+            rel = fpath.resolve(strict=True).relative_to(root).as_posix()
             known_repo_files.add(rel)
             if fname.lower().endswith(".cs"):
                 owner = _find_owning_project(rel, projects_by_dir)
-                cs_files.append(parse_csharp_file(fpath, root, project=owner))
+                cs_files.append(
+                    parse_csharp_file(
+                        fpath,
+                        root,
+                        project=owner,
+                        max_bytes=max_source_bytes,
+                    )
+                )
             elif _POLYGLOT_TEST_RE.search(rel):
                 polyglot_tests.append(rel)
 
     cs_tuple = tuple(cs_files)
-    links = _link_tests_to_production(root, projects, cs_tuple)
+    links = _link_tests_to_production(projects, cs_tuple)
 
     repo_analysis = RepositoryAnalysis(
         repo_root=str(root),

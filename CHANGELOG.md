@@ -5,6 +5,15 @@ All notable changes to `py-coverlet` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-28
+
+### Added
+- **In-memory C# parsing & static reachability API:** Exported `parse_csharp_source(text, rel_path, *, project=None)` and `compute_csharp_reachability(prod_files, test_files, *, projects=(), test_sources=None, global_usings=None)` so downstream consumers with centralized file walkers (such as `enaible-analyzers`) can analyze already-discovered `.cs` text in memory with zero extra filesystem traversal.
+
+### Fixed
+- **Symlink containment & bounded reads across project/repo discovery:** Enforced `resolve(strict=True).is_relative_to(resolved_root)` and non-symlink checks across `discover_dotnet_projects`, `analyze_repository`, `parse_csproj`, `parse_solution_projects`, and `parse_csharp_file`, with bounded reads (`DEFAULT_MAX_SOURCE_BYTES` / `DEFAULT_MAX_PROJECT_BYTES`).
+- **Project role English-word guard:** Guarded `_classify_project_role` against English words ending in `tests`/`test` (`contests`, `protests`, `attests`, `detests`, `latest`, etc.) when neither `IsTestProject=true` nor a test package is present.
+
 ## [0.1.1] - 2026-12-28
 
 ### Fixed

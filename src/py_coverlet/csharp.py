@@ -6,6 +6,11 @@ import re
 from pathlib import Path, PurePosixPath
 
 from py_coverlet.models import CSharpFileAnalysis, CSharpProjectInfo, FileSurfaceKind
+from py_coverlet.paths import to_posix_separators
+from py_coverlet.xml_safety import read_bounded_bytes
+
+DEFAULT_MAX_SOURCE_BYTES: int = 1024 * 1024  # 1 MiB bounded read cap for C# source files
+_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b")
 
 # Strip comments & string literals safely for structural scanning without catastrophic backtracking.
 _CS_COMMENT_OR_STRING_RE = re.compile(
@@ -270,17 +275,18 @@ def _classify_surface_kind(
     return "executable"
 
 
-def parse_csharp_file(
-    path: Path,
-    repo_root: Path,
+def parse_csharp_source(
+    text: str,
+    rel_path: str,
     *,
     project: CSharpProjectInfo | None = None,
+    has_utf8_bom: bool | None = None,
 ) -> CSharpFileAnalysis:
-    """Parse a C# file with `utf-8-sig` BOM safety and classify its coverage surface."""
-    raw_bytes = path.read_bytes()
-    has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
-    raw_text = raw_bytes.decode("utf-8-sig", errors="replace")
-    rel_path = path.resolve().relative_to(repo_root.resolve()).as_posix()
+    """Parse already-loaded C# source text in memory with zero disk I/O."""
+    detected_bom = text.startswith("\ufeff")
+    bom_flag = detected_bom if has_utf8_bom is None else has_utf8_bom
+    raw_text = text.lstrip("\ufeff")
+    norm_rel = to_posix_separators(rel_path)
 
     cleaned = _strip_comments_and_strings(raw_text)
 
@@ -316,7 +322,7 @@ def parse_csharp_file(
     has_test_attrs = bool(attrs_lower & _TEST_METHOD_ATTRS)
 
     surface_kind = _classify_surface_kind(
-        rel_path=rel_path,
+        rel_path=norm_rel,
         raw_text=raw_text,
         cleaned_text=cleaned,
         project=project,
@@ -325,12 +331,18 @@ def parse_csharp_file(
         has_test_attrs=has_test_attrs,
     )
 
-    is_partial_dotted, base_partial_stem = _detect_dotted_partial(path.name)
+    filename = PurePosixPath(norm_rel).name
+    is_partial_dotted, base_partial_stem = _detect_dotted_partial(filename)
     non_blank_lines = sum(1 for line in raw_text.splitlines() if line.strip())
     test_signals = _detect_test_signals(raw_text, attrs_lower)
 
+    # Extract identifiers once for test files so in-memory reachability needs no second read.
+    referenced_identifiers: tuple[str, ...] = ()
+    if surface_kind in {"test", "sample_test"}:
+        referenced_identifiers = tuple(sorted(set(_IDENT_RE.findall(raw_text))))
+
     return CSharpFileAnalysis(
-        path=rel_path,
+        path=norm_rel,
         project_path=project.path if project else None,
         assembly_name=project.assembly_name if project else None,
         root_namespace=project.root_namespace if project else None,
@@ -340,9 +352,38 @@ def parse_csharp_file(
         declared_types=tuple(declared_types),
         attributes=tuple(attrs),
         surface_kind=surface_kind,
-        has_utf8_bom=has_bom,
+        has_utf8_bom=bom_flag,
         is_partial_dotted=is_partial_dotted,
         base_partial_stem=base_partial_stem,
         non_blank_lines=non_blank_lines,
         test_signals=test_signals,
+        referenced_identifiers=referenced_identifiers,
+    )
+
+
+def parse_csharp_file(
+    path: Path,
+    repo_root: Path,
+    *,
+    project: CSharpProjectInfo | None = None,
+    max_bytes: int = DEFAULT_MAX_SOURCE_BYTES,
+) -> CSharpFileAnalysis:
+    """Read a C# file (symlink-contained, bounded, `utf-8-sig`) and classify its coverage surface."""
+    resolved_root = repo_root.resolve()
+    if path.is_symlink():
+        raise ValueError(f"Refusing to read symlinked C# file: {path}")
+    resolved_path = path.resolve(strict=True)
+    if not resolved_path.is_file() or not resolved_path.is_relative_to(resolved_root):
+        raise ValueError(f"Refusing to read C# file outside repository root: {path}")
+
+    raw_bytes = read_bounded_bytes(resolved_path, max_bytes=max_bytes)
+    has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+    raw_text = raw_bytes.decode("utf-8-sig", errors="replace")
+    rel_path = resolved_path.relative_to(resolved_root).as_posix()
+
+    return parse_csharp_source(
+        raw_text,
+        rel_path,
+        project=project,
+        has_utf8_bom=has_bom,
     )

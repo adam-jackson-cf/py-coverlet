@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import NoReturn
 from xml.parsers import expat
 
+DEFAULT_MAX_FILE_BYTES: int = 10 * 1024 * 1024  # 10 MiB safety cap for text/XML reads
+
 _FORBIDDEN_XML_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _XML_ENCODING_DECL_RE = re.compile(
     r'^(<\?xml\b[^>]*?\bencoding\s*=\s*)(["\'])([^"\']+)\2',
@@ -34,14 +36,24 @@ def decode_xml_bytes(raw: bytes) -> str:
     return raw.decode("utf-8-sig", errors="replace")
 
 
-def read_text_utf8_sig(path: Path) -> str:
-    """Read a text file with UTF-8 BOM handling (`utf-8-sig`)."""
-    return path.read_text(encoding="utf-8-sig", errors="replace")
+def read_bounded_bytes(path: Path, max_bytes: int = DEFAULT_MAX_FILE_BYTES) -> bytes:
+    """Read at most `max_bytes` from `path` safely."""
+    if max_bytes <= 0:
+        return b""
+    with path.open("rb") as fh:
+        return fh.read(max_bytes)
 
 
-def read_xml_text(path: Path) -> str:
-    """Read an XML file as text, decoding UTF-16 LE/BE or UTF-8 cleanly."""
-    return decode_xml_bytes(path.read_bytes())
+def read_text_utf8_sig(path: Path, *, max_bytes: int = DEFAULT_MAX_FILE_BYTES) -> str:
+    """Read a text file with UTF-8 BOM handling (`utf-8-sig`) up to `max_bytes`."""
+    return read_bounded_bytes(path, max_bytes=max_bytes).decode(
+        "utf-8-sig", errors="replace"
+    )
+
+
+def read_xml_text(path: Path, *, max_bytes: int = DEFAULT_MAX_FILE_BYTES) -> str:
+    """Read an XML file as text up to `max_bytes`, decoding UTF-16 LE/BE or UTF-8 cleanly."""
+    return decode_xml_bytes(read_bounded_bytes(path, max_bytes=max_bytes))
 
 
 def _parse_with_hardened_expat(payload: bytes | str, *, source: str) -> ET.Element:

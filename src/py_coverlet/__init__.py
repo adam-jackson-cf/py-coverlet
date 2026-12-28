@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
-from py_coverlet.analyzer import analyze_repository
-from py_coverlet.csharp import parse_csharp_file
+from py_coverlet.analyzer import analyze_repository, compute_csharp_reachability
+from py_coverlet.csharp import (
+    DEFAULT_MAX_SOURCE_BYTES,
+    parse_csharp_file,
+    parse_csharp_source,
+)
 from py_coverlet.discovery import discover_runsettings, discover_test_results
 from py_coverlet.filters import (
     apply_settings,
@@ -62,10 +66,11 @@ from py_coverlet.serializers import (
 )
 from py_coverlet.xml_safety import UnsafeXmlError
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 __all__ = [
     "DEFAULT_EXCLUDE_BY_ATTRIBUTE",
+    "DEFAULT_MAX_SOURCE_BYTES",
     "BranchPoint",
     "CSharpFileAnalysis",
     "CSharpProjectInfo",
@@ -89,6 +94,7 @@ __all__ = [
     "__version__",
     "analyze_repository",
     "apply_settings",
+    "compute_csharp_reachability",
     "detect_coverage_format",
     "discover_dotnet_projects",
     "discover_runsettings",
@@ -106,6 +112,7 @@ __all__ = [
     "parse_coverlet_json",
     "parse_coverlet_json_text",
     "parse_csharp_file",
+    "parse_csharp_source",
     "parse_csproj",
     "parse_lcov",
     "parse_lcov_text",
