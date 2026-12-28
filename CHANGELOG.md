@@ -5,6 +5,13 @@ All notable changes to `py-coverlet` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-28
+
+### Fixed
+- **Fail-closed file size limits (zero silent mid-file truncation):** Added `FileSizeLimitError(ValueError)` and updated `read_bounded_bytes`, `read_text_utf8_sig`, `read_xml_text`, `parse_csharp_file`, `parse_csproj`, `parse_solution_projects`, and `discover_dotnet_projects` to raise `FileSizeLimitError` instead of silently truncating oversized `.cs`, `.sln`, `.slnx`, `.csproj`, `Directory.Build.props`, or XML files.
+- **Explicit structured warnings in repository analysis:** `analyze_repository` skips oversized files rather than parsing truncated content and records explicit `file_size_limit_exceeded:` warnings in `report.warnings` and `to_enaible_json(...)["warnings"]`.
+- **Header sniffing decoupled from full-file limit:** `detect_coverage_format` uses `read_prefix_bytes` so valid multi-megabyte Coverlet XML artifacts are detected cleanly without truncation or false limit errors.
+
 ## [0.4.0] - 2026-12-28
 
 ### Added

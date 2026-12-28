@@ -21,6 +21,25 @@ class UnsafeXmlError(ValueError):
     """Raised when an XML payload contains forbidden DTD or ENTITY declarations."""
 
 
+class FileSizeLimitError(ValueError):
+    """Raised when a file exceeds its configured maximum byte read limit."""
+
+    def __init__(
+        self,
+        path: Path | str,
+        *,
+        max_bytes: int,
+        actual_bytes: int | None = None,
+    ) -> None:
+        self.path = str(path)
+        self.max_bytes = max_bytes
+        self.actual_bytes = actual_bytes
+        detail = f" ({actual_bytes} bytes)" if actual_bytes is not None else ""
+        super().__init__(
+            f"File exceeds maximum read limit of {max_bytes} bytes{detail}: {path}"
+        )
+
+
 def decode_xml_bytes(raw: bytes) -> str:
     """Decode XML bytes cleanly, supporting UTF-16 LE/BE (with or without BOM) and UTF-8."""
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
@@ -36,23 +55,42 @@ def decode_xml_bytes(raw: bytes) -> str:
     return raw.decode("utf-8-sig", errors="replace")
 
 
-def read_bounded_bytes(path: Path, max_bytes: int = DEFAULT_MAX_FILE_BYTES) -> bytes:
-    """Read at most `max_bytes` from `path` safely."""
+def read_prefix_bytes(path: Path, max_bytes: int) -> bytes:
+    """Read up to `max_bytes` prefix bytes for intentional format sniffing (never for full parsing)."""
     if max_bytes <= 0:
         return b""
     with path.open("rb") as fh:
         return fh.read(max_bytes)
 
 
+def read_bounded_bytes(path: Path, max_bytes: int = DEFAULT_MAX_FILE_BYTES) -> bytes:
+    """Read all bytes from `path`, raising `FileSizeLimitError` if it exceeds `max_bytes`.
+
+    Reads at most `max_bytes + 1` bytes so oversized inputs cannot exhaust memory and are
+    never silently truncated mid-file.
+    """
+    if max_bytes < 0:
+        raise ValueError(f"max_bytes must be non-negative, got {max_bytes}")
+    with path.open("rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        try:
+            actual_bytes: int | None = path.stat().st_size
+        except OSError:
+            actual_bytes = None
+        raise FileSizeLimitError(path, max_bytes=max_bytes, actual_bytes=actual_bytes)
+    return data
+
+
 def read_text_utf8_sig(path: Path, *, max_bytes: int = DEFAULT_MAX_FILE_BYTES) -> str:
-    """Read a text file with UTF-8 BOM handling (`utf-8-sig`) up to `max_bytes`."""
+    """Read a text file with UTF-8 BOM handling (`utf-8-sig`), failing closed above `max_bytes`."""
     return read_bounded_bytes(path, max_bytes=max_bytes).decode(
         "utf-8-sig", errors="replace"
     )
 
 
 def read_xml_text(path: Path, *, max_bytes: int = DEFAULT_MAX_FILE_BYTES) -> str:
-    """Read an XML file as text up to `max_bytes`, decoding UTF-16 LE/BE or UTF-8 cleanly."""
+    """Read an XML file as text, decoding UTF-16 LE/BE or UTF-8 and failing closed above `max_bytes`."""
     return decode_xml_bytes(read_bounded_bytes(path, max_bytes=max_bytes))
 
 

@@ -67,9 +67,9 @@ from py_coverlet.serializers import (
     to_cobertura_xml,
     to_enaible_json,
 )
-from py_coverlet.xml_safety import UnsafeXmlError
+from py_coverlet.xml_safety import FileSizeLimitError, UnsafeXmlError
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 __all__ = [
     "DEFAULT_EXCLUDE_BY_ATTRIBUTE",
@@ -84,6 +84,7 @@ __all__ = [
     "CoverageSummary",
     "CoverletSettings",
     "FileCoverage",
+    "FileSizeLimitError",
     "FileSurfaceKind",
     "MethodCoverage",
     "ModuleCoverage",

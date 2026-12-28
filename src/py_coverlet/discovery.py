@@ -6,7 +6,7 @@ import os
 import re
 from pathlib import Path
 
-from py_coverlet.xml_safety import read_xml_text
+from py_coverlet.xml_safety import FileSizeLimitError, read_xml_text
 
 _GUID_DIR_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -178,7 +178,11 @@ def _pick_preferred_artifact(
     return min(candidates, key=lambda p: (_priority_for_artifact(p), p.name.lower()))
 
 
-def discover_runsettings(repo_root: Path | str) -> list[Path]:
+def discover_runsettings(
+    repo_root: Path | str,
+    *,
+    warnings_out: list[str] | None = None,
+) -> list[Path]:
     """Discover `.runsettings` files in a repo, prioritizing Coverlet XPlat configs."""
     root = Path(repo_root).resolve()
     if not root.is_dir():
@@ -202,7 +206,13 @@ def discover_runsettings(repo_root: Path | str) -> list[Path]:
             path = current / fname
             if not _is_contained_regular_file(path, root):
                 continue
-            text = read_xml_text(path)
+            try:
+                text = read_xml_text(path)
+            except FileSizeLimitError as exc:
+                if warnings_out is not None:
+                    rel = path.resolve(strict=True).relative_to(root).as_posix()
+                    warnings_out.append(f"file_size_limit_exceeded: skipped {rel}: {exc}")
+                continue
             lowered = text.lower()
             if "xplat code coverage" in lowered or "coverlet" in lowered:
                 coverlet_configs.append(path)

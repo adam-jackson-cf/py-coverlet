@@ -27,11 +27,13 @@ from py_coverlet.models import (
 )
 from py_coverlet.parsers import parse_coverage_file, parse_runsettings
 from py_coverlet.project import (
+    DEFAULT_MAX_PROJECT_BYTES,
     _is_contained_dir,
     _is_contained_file,
     discover_dotnet_projects,
 )
 from py_coverlet.runner import DEFAULT_TEST_TIMEOUT_SECONDS, collect_coverage
+from py_coverlet.xml_safety import FileSizeLimitError
 
 _SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -393,13 +395,16 @@ def analyze_repository(
     artifacts: Sequence[Path | str] | None = None,
     runsettings: Path | str | None = None,
     max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES,
+    max_project_bytes: int = DEFAULT_MAX_PROJECT_BYTES,
     run_tests: bool = False,
     timeout_seconds: float = DEFAULT_TEST_TIMEOUT_SECONDS,
     dotnet_executable: str | None = None,
 ) -> CoverageReport:
     """Analyze a .NET/C# repository combining real Coverlet runtime coverage & C# project graph.
 
-    Enforces symlink containment, bounded file reads, and strict epistemic separation:
+    Enforces symlink containment, fail-closed size limits (recording explicit structured
+    `warnings` whenever an oversized `.csproj`, `.props`, `.runsettings`, or `.cs` file is
+    skipped rather than silently truncating mid-file), and strict epistemic separation:
     - Reports runtime coverage `%` (`mode="runtime"`) ONLY from real coverage artifacts.
     - When `run_tests=True` and no explicit `artifacts` are provided, invokes
       `dotnet test --collect:"XPlat Code Coverage"` into a temporary `--results-directory`
@@ -412,8 +417,10 @@ def analyze_repository(
     if not root.is_dir():
         raise FileNotFoundError(f"Repository root does not exist: {root}")
 
+    warnings: list[str] = []
+
     # 1. Discover & parse .runsettings
-    discovered_runsettings = discover_runsettings(root)
+    discovered_runsettings = discover_runsettings(root, warnings_out=warnings)
     settings: CoverletSettings | None = None
     selected_runsettings_path: Path | None = None
     if runsettings is not None:
@@ -435,15 +442,19 @@ def analyze_repository(
                 settings = parsed
                 break
 
-    # 2. Discover .sln / .slnx / .csproj project graph (symlink-contained & bounded)
-    solutions, projects = discover_dotnet_projects(root)
+    # 2. Discover .sln / .slnx / .csproj project graph (symlink-contained & fail-closed on oversized files)
+    solutions, projects = discover_dotnet_projects(
+        root,
+        max_bytes=max_project_bytes,
+        warnings_out=warnings,
+    )
     # Sort longest directory prefix first so nested projects claim their files first.
     projects_by_dir = sorted(
         [(p.directory, p) for p in projects],
         key=lambda item: (-len(item[0]), item[0]),
     )
 
-    # 3. Walk C# source files & polyglot test files (symlink-contained & bounded)
+    # 3. Walk C# source files & polyglot test files (symlink-contained & fail-closed on oversized files)
     cs_files: list[CSharpFileAnalysis] = []
     polyglot_tests: list[str] = []
     known_repo_files: set[str] = set()
@@ -466,14 +477,17 @@ def analyze_repository(
             known_repo_files.add(rel)
             if fname.lower().endswith(".cs"):
                 owner = _find_owning_project(rel, projects_by_dir)
-                cs_files.append(
-                    parse_csharp_file(
-                        fpath,
-                        root,
-                        project=owner,
-                        max_bytes=max_source_bytes,
+                try:
+                    cs_files.append(
+                        parse_csharp_file(
+                            fpath,
+                            root,
+                            project=owner,
+                            max_bytes=max_source_bytes,
+                        )
                     )
-                )
+                except FileSizeLimitError as exc:
+                    warnings.append(f"file_size_limit_exceeded: skipped {rel}: {exc}")
             elif _POLYGLOT_TEST_RE.search(rel):
                 polyglot_tests.append(rel)
 
@@ -507,6 +521,8 @@ def analyze_repository(
             known_files=known_repo_files,
         )
         collected.repository_analysis = repo_analysis
+        if warnings:
+            collected.warnings = tuple(dict.fromkeys((*warnings, *collected.warnings)))
         return collected
 
     artifact_paths: list[Path]
@@ -526,6 +542,8 @@ def analyze_repository(
         ]
         merged = merge_reports(parsed_reports, settings=settings, repo_root=root)
         merged.repository_analysis = repo_analysis
+        if warnings:
+            merged.warnings = tuple(dict.fromkeys((*warnings, *merged.warnings)))
         return merged
 
     # Strict epistemic separation: NEVER fabricate runtime % without real artifacts!
@@ -534,4 +552,5 @@ def analyze_repository(
         source_format="unmeasured",
         settings=settings,
         repository_analysis=repo_analysis,
+        warnings=tuple(warnings),
     )

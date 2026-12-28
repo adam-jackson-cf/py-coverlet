@@ -14,6 +14,7 @@ from typing import Literal
 from py_coverlet.models import CSharpProjectInfo
 from py_coverlet.paths import to_posix_separators
 from py_coverlet.xml_safety import (
+    FileSizeLimitError,
     local_tag,
     parse_xml_bytes,
     read_bounded_bytes,
@@ -363,11 +364,9 @@ def parse_solution_projects(
     results: list[str] = []
 
     if solution_path.suffix.lower() == ".slnx":
+        raw_bytes = read_bounded_bytes(solution_path, max_bytes=max_bytes)
         try:
-            root = parse_xml_bytes(
-                read_bounded_bytes(solution_path, max_bytes=max_bytes),
-                source=str(solution_path),
-            )
+            root = parse_xml_bytes(raw_bytes, source=str(solution_path))
         except ValueError:
             return []
 
@@ -454,11 +453,14 @@ def _extract_msbuild_xml_props(
 ) -> _InheritedProps:
     """Extract key properties/usings from a `Directory.Build.props` or `.csproj` file."""
     try:
-        root = parse_xml_bytes(
-            read_bounded_bytes(xml_path, max_bytes=max_bytes),
-            source=str(xml_path),
-        )
-    except (OSError, ValueError):
+        raw_bytes = read_bounded_bytes(xml_path, max_bytes=max_bytes)
+    except FileSizeLimitError:
+        raise
+    except OSError:
+        return _InheritedProps()
+    try:
+        root = parse_xml_bytes(raw_bytes, source=str(xml_path))
+    except ValueError:
         return _InheritedProps()
 
     root_ns: str | None = None
@@ -704,11 +706,18 @@ def parse_csproj(
     proj_refs: list[str] = []
 
     try:
-        root = parse_xml_bytes(
-            read_bounded_bytes(resolved_proj, max_bytes=max_bytes),
-            source=str(resolved_proj),
-        )
-    except (OSError, ValueError):
+        raw_proj_bytes = read_bounded_bytes(resolved_proj, max_bytes=max_bytes)
+    except FileSizeLimitError:
+        raise
+    except OSError:
+        raw_proj_bytes = b""
+
+    if raw_proj_bytes:
+        try:
+            root = parse_xml_bytes(raw_proj_bytes, source=str(resolved_proj))
+        except ValueError:
+            root = ET.Element("Project")
+    else:
         root = ET.Element("Project")
 
     for elem in root.iter():
@@ -794,10 +803,14 @@ def discover_dotnet_projects(
     max_bytes: int = DEFAULT_MAX_PROJECT_BYTES,
     load_props: bool = True,
     allowed_props_files: PropsAllowFilter | None = None,
+    warnings_out: list[str] | None = None,
 ) -> tuple[tuple[str, ...], tuple[CSharpProjectInfo, ...]]:
     """Discover all `.sln`/`.slnx` solutions and `.csproj` projects inside `repo_root`.
 
     Skips symlinked directories and any files resolving outside `repo_root`.
+    When `warnings_out` is provided, oversized `.csproj` / `Directory.Build.props` files
+    exceeding `max_bytes` are skipped with an explicit structured warning instead of
+    silently truncating; otherwise `FileSizeLimitError` is raised.
     """
     resolved_root = repo_root.resolve()
     solutions: list[str] = []
@@ -826,15 +839,22 @@ def discover_dotnet_projects(
                 csproj_paths.append(fpath)
 
     props_cache: dict[Path, _InheritedProps] = {}
-    projects = [
-        parse_csproj(
-            p,
-            resolved_root,
-            props_cache=props_cache,
-            max_bytes=max_bytes,
-            load_props=load_props,
-            allowed_props_files=allowed_props_files,
-        )
-        for p in sorted(csproj_paths)
-    ]
+    projects: list[CSharpProjectInfo] = []
+    for p in sorted(csproj_paths):
+        try:
+            projects.append(
+                parse_csproj(
+                    p,
+                    resolved_root,
+                    props_cache=props_cache,
+                    max_bytes=max_bytes,
+                    load_props=load_props,
+                    allowed_props_files=allowed_props_files,
+                )
+            )
+        except FileSizeLimitError as exc:
+            if warnings_out is None:
+                raise
+            rel = p.resolve(strict=True).relative_to(resolved_root).as_posix()
+            warnings_out.append(f"file_size_limit_exceeded: skipped {rel}: {exc}")
     return tuple(sorted(solutions)), tuple(projects)

@@ -10,9 +10,11 @@ import pytest
 
 from py_coverlet import (
     CSharpProjectInfo,
+    FileSizeLimitError,
     UnsafeXmlError,
     analyze_repository,
     compute_csharp_reachability,
+    detect_coverage_format,
     discover_dotnet_projects,
     discover_runsettings,
     discover_test_results,
@@ -30,9 +32,16 @@ from py_coverlet import (
     parse_runsettings,
     parse_runsettings_xml,
     parse_solution_projects,
+    to_enaible_json,
 )
 from py_coverlet.project import _classify_project_role
-from py_coverlet.xml_safety import _parse_with_hardened_expat, parse_xml_bytes
+from py_coverlet.xml_safety import (
+    _parse_with_hardened_expat,
+    parse_xml_bytes,
+    read_bounded_bytes,
+    read_text_utf8_sig,
+    read_xml_text,
+)
 
 
 def test_overflow_and_non_finite_values_never_crash() -> None:
@@ -491,7 +500,7 @@ def test_symlink_containment_and_bounded_reads_in_project_and_repo_discovery(
     with pytest.raises(ValueError, match="outside repository root"):
         parse_solution_projects(repo / "Linked.slnx", repo)
 
-    # Bounded read cap truncates oversized C# file without reading past max_bytes
+    # Oversized C# file fails closed with FileSizeLimitError (never silently truncates!)
     big_cs = repo / "src" / "App" / "Big.cs"
     big_cs.write_text(
         "namespace App;\npublic class EarlyType { public int A() => 1; }\n"
@@ -499,9 +508,111 @@ def test_symlink_containment_and_bounded_reads_in_project_and_repo_discovery(
         + "public class LateType { public int B() => 2; }\n",
         encoding="utf-8",
     )
-    bounded = parse_csharp_file(big_cs, repo, max_bytes=128)
-    assert "EarlyType" in bounded.declared_types
-    assert "LateType" not in bounded.declared_types
+    with pytest.raises(FileSizeLimitError) as exc_info:
+        parse_csharp_file(big_cs, repo, max_bytes=128)
+    assert exc_info.value.max_bytes == 128
+    assert exc_info.value.actual_bytes is not None and exc_info.value.actual_bytes > 128
+
+
+def test_oversized_files_never_silently_truncate_across_parsers_and_repo_analysis(
+    tmp_path: Path,
+) -> None:
+    """Oversized C#, .sln, .slnx, .csproj, Directory.Build.props, and XML fail closed or warn."""
+    # 1. Exact boundary succeeds; +1 byte raises FileSizeLimitError (no silent truncation)
+    sample = tmp_path / "exact.xml"
+    payload = b"<root>1234</root>"
+    sample.write_bytes(payload)
+    assert read_bounded_bytes(sample, max_bytes=len(payload)) == payload
+    assert read_xml_text(sample, max_bytes=len(payload)) == "<root>1234</root>"
+    assert read_text_utf8_sig(sample, max_bytes=len(payload)) == "<root>1234</root>"
+
+    with pytest.raises(FileSizeLimitError):
+        read_bounded_bytes(sample, max_bytes=len(payload) - 1)
+    with pytest.raises(FileSizeLimitError):
+        read_xml_text(sample, max_bytes=len(payload) - 1)
+    with pytest.raises(FileSizeLimitError):
+        read_text_utf8_sig(sample, max_bytes=len(payload) - 1)
+
+    # 2. Oversized .sln and .slnx fail closed instead of silently dropping tail projects
+    repo = tmp_path / "repo"
+    (repo / "src" / "Head").mkdir(parents=True)
+    (repo / "src" / "Tail").mkdir(parents=True)
+    head_proj = repo / "src" / "Head" / "Head.csproj"
+    tail_proj = repo / "src" / "Tail" / "Tail.csproj"
+    head_proj.write_text(
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>',
+        encoding="utf-8",
+    )
+    tail_proj.write_text(
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework>'
+        + ("<!-- pad -->" * 40)
+        + "</PropertyGroup></Project>",
+        encoding="utf-8",
+    )
+
+    sln = repo / "Big.sln"
+    sln.write_text(
+        'Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Head", "src\\Head\\Head.csproj", "{11111111-1111-1111-1111-111111111111}"\nEndProject\n'
+        + ("# padding\n" * 60)
+        + 'Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Tail", "src\\Tail\\Tail.csproj", "{22222222-2222-2222-2222-222222222222}"\nEndProject\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(FileSizeLimitError):
+        parse_solution_projects(sln, repo, max_bytes=200)
+
+    slnx = repo / "Big.slnx"
+    slnx.write_text(
+        '<Solution><Project Path="src/Head/Head.csproj" />'
+        + ("<!-- pad -->" * 40)
+        + '<Project Path="src/Tail/Tail.csproj" /></Solution>',
+        encoding="utf-8",
+    )
+    with pytest.raises(FileSizeLimitError):
+        parse_solution_projects(slnx, repo, max_bytes=200)
+
+    # 3. Oversized .csproj and oversized Directory.Build.props fail closed
+    with pytest.raises(FileSizeLimitError):
+        parse_csproj(tail_proj, repo, max_bytes=200)
+
+    props = repo / "Directory.Build.props"
+    props.write_text(
+        "<Project><PropertyGroup>" + ("<!-- pad -->" * 40) + "</PropertyGroup></Project>",
+        encoding="utf-8",
+    )
+    with pytest.raises(FileSizeLimitError):
+        parse_csproj(head_proj, repo, max_bytes=200)
+    props.unlink()
+
+    # 4. analyze_repository skips oversized .csproj / .cs files and surfaces explicit warnings
+    small_cs = repo / "src" / "Head" / "Small.cs"
+    small_cs.write_text("namespace Head;\npublic class Small { public int X() => 1; }\n", encoding="utf-8")
+    huge_cs = repo / "src" / "Head" / "Huge.cs"
+    huge_cs.write_text(
+        "namespace Head;\npublic class Early { public int A() => 1; }\n"
+        + ("// pad\n" * 100)
+        + "public class Late { public int B() => 2; }\n",
+        encoding="utf-8",
+    )
+
+    rep = analyze_repository(repo, max_source_bytes=200, max_project_bytes=200)
+    assert rep.repository_analysis is not None
+    # Small.cs and Head.csproj parsed; Huge.cs and Tail.csproj skipped (never silently truncated!)
+    assert [f.path for f in rep.repository_analysis.files] == ["src/Head/Small.cs"]
+    assert [p.path for p in rep.repository_analysis.projects] == ["src/Head/Head.csproj"]
+    assert any("file_size_limit_exceeded:" in w and "src/Head/Huge.cs" in w for w in rep.warnings)
+    assert any("file_size_limit_exceeded:" in w and "src/Tail/Tail.csproj" in w for w in rep.warnings)
+    ej = to_enaible_json(rep)
+    assert ej["warnings"] == list(rep.warnings)
+
+    # 5. detect_coverage_format sniffs prefix cleanly without failing on large Cobertura XML
+    large_cob = tmp_path / "large.cobertura.xml"
+    large_cob.write_text(
+        '<?xml version="1.0" encoding="utf-8"?><coverage><packages>'
+        + ("<!-- comment -->" * 1000)
+        + "</packages></coverage>",
+        encoding="utf-8",
+    )
+    assert detect_coverage_format(large_cob) == "cobertura"
 
 
 def test_in_memory_parse_csharp_source_and_compute_csharp_reachability() -> None:

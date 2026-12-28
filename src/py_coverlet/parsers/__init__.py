@@ -13,7 +13,7 @@ from py_coverlet.parsers.coverlet_json import (
 from py_coverlet.parsers.lcov import parse_lcov, parse_lcov_text
 from py_coverlet.parsers.opencover import parse_opencover, parse_opencover_xml
 from py_coverlet.parsers.runsettings import parse_runsettings, parse_runsettings_xml
-from py_coverlet.xml_safety import read_xml_text
+from py_coverlet.xml_safety import decode_xml_bytes, read_prefix_bytes
 
 
 def detect_coverage_format(path: Path) -> str:
@@ -24,7 +24,7 @@ def detect_coverage_format(path: Path) -> str:
     if name.endswith((".info", ".lcov")):
         return "lcov"
 
-    head = read_xml_text(path)[:4096].lstrip()
+    head = decode_xml_bytes(read_prefix_bytes(path, 8192))[:4096].lstrip()
     if head.startswith("{"):
         return "coverlet-json"
     if "<CoverageSession" in head or "<coveragesession" in head.lower():
