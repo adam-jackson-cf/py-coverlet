@@ -31,6 +31,7 @@ from py_coverlet.project import (
     _is_contained_file,
     discover_dotnet_projects,
 )
+from py_coverlet.runner import DEFAULT_TEST_TIMEOUT_SECONDS, collect_coverage
 
 _SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -392,11 +393,18 @@ def analyze_repository(
     artifacts: Sequence[Path | str] | None = None,
     runsettings: Path | str | None = None,
     max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES,
+    run_tests: bool = False,
+    timeout_seconds: float = DEFAULT_TEST_TIMEOUT_SECONDS,
+    dotnet_executable: str | None = None,
 ) -> CoverageReport:
     """Analyze a .NET/C# repository combining real Coverlet runtime coverage & C# project graph.
 
     Enforces symlink containment, bounded file reads, and strict epistemic separation:
     - Reports runtime coverage `%` (`mode="runtime"`) ONLY from real coverage artifacts.
+    - When `run_tests=True` and no explicit `artifacts` are provided, invokes
+      `dotnet test --collect:"XPlat Code Coverage"` into a temporary `--results-directory`
+      bounded by `timeout_seconds`, failing closed with structured `warnings` and
+      `mode="unmeasured"` if `dotnet` is missing, times out, or fails.
     - When no runtime artifacts are present, returns `mode="unmeasured"` with full
       `repository_analysis` (never fabricates fake percentages from static link counts).
     """
@@ -407,8 +415,10 @@ def analyze_repository(
     # 1. Discover & parse .runsettings
     discovered_runsettings = discover_runsettings(root)
     settings: CoverletSettings | None = None
+    selected_runsettings_path: Path | None = None
     if runsettings is not None:
-        settings = parse_runsettings(runsettings)
+        selected_runsettings_path = Path(runsettings).resolve()
+        settings = parse_runsettings(selected_runsettings_path)
     elif discovered_runsettings:
         # Auto-apply Coverlet XPlat runsettings when present.
         for rs_path in discovered_runsettings:
@@ -421,6 +431,7 @@ def analyze_repository(
                 or parsed.threshold is not None
                 or parsed.threshold_by_type
             ):
+                selected_runsettings_path = rs_path
                 settings = parsed
                 break
 
@@ -485,7 +496,19 @@ def analyze_repository(
         ),
     )
 
-    # 4. Ingest & merge real runtime Coverlet artifacts (if provided or auto-discovered)
+    # 4. Ingest & merge real runtime Coverlet artifacts (explicit, opt-in runner, or discovered)
+    if artifacts is None and run_tests:
+        collected = collect_coverage(
+            root,
+            runsettings=selected_runsettings_path,
+            settings=settings,
+            timeout_seconds=timeout_seconds,
+            dotnet_executable=dotnet_executable,
+            known_files=known_repo_files,
+        )
+        collected.repository_analysis = repo_analysis
+        return collected
+
     artifact_paths: list[Path]
     if artifacts is not None:
         artifact_paths = [Path(a) for a in artifacts]

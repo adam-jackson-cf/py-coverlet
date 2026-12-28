@@ -61,6 +61,7 @@ from py_coverlet.project import (
     parse_csproj,
     parse_solution_projects,
 )
+from py_coverlet.runner import DEFAULT_TEST_TIMEOUT_SECONDS, collect_coverage
 from py_coverlet.serializers import (
     format_summary_table,
     to_cobertura_xml,
@@ -68,11 +69,12 @@ from py_coverlet.serializers import (
 )
 from py_coverlet.xml_safety import UnsafeXmlError
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "DEFAULT_EXCLUDE_BY_ATTRIBUTE",
     "DEFAULT_MAX_SOURCE_BYTES",
+    "DEFAULT_TEST_TIMEOUT_SECONDS",
     "BranchPoint",
     "CSharpFileAnalysis",
     "CSharpProjectInfo",
@@ -97,6 +99,7 @@ __all__ = [
     "__version__",
     "analyze_repository",
     "apply_settings",
+    "collect_coverage",
     "compute_csharp_reachability",
     "detect_coverage_format",
     "discover_dotnet_projects",

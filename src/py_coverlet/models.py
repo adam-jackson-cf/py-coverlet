@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Literal
 
-CoverageMode = Literal["runtime", "unmeasured"]
+CoverageMode = Literal["runtime", "static_reachability", "hybrid", "unmeasured"]
 ThresholdMetric = Literal["line", "branch", "method"]
 ThresholdStat = Literal["minimum", "total", "average"]
 FileSurfaceKind = Literal[
@@ -430,6 +430,7 @@ class CoverageReport:
     settings: CoverletSettings | None = None
     threshold_result: ThresholdResult | None = None
     repository_analysis: RepositoryAnalysis | None = None
+    warnings: tuple[str, ...] = ()
     timestamp: int | None = None
     version: str = ""
 

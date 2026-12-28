@@ -5,6 +5,12 @@ All notable changes to `py-coverlet` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-28
+
+### Added
+- **Opt-in runtime coverage runner (`collect_coverage` & `analyze_repository(..., run_tests=True)`):** Invokes `dotnet test --collect:"XPlat Code Coverage"` into a temporary `--results-directory` (never polluting the target repository), bounded by `timeout_seconds`, failing closed with structured `warnings` and `mode="unmeasured"` whenever `dotnet` is missing, times out, fails, or produces no artifacts. Also exposed via `py-coverlet analyze --run-tests --timeout`.
+- **Uniform `CoverageMode` alignment & report warnings:** Expanded `CoverageMode` to `Literal["runtime", "static_reachability", "hybrid", "unmeasured"]` and added `warnings: tuple[str, ...]` to `CoverageReport` and `to_enaible_json(...)` while keeping strict epistemic guarantees (`summary.*_pct` are `None` for `"static_reachability"` and `"unmeasured"`).
+
 ## [0.3.0] - 2026-12-28
 
 ### Added

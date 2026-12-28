@@ -175,7 +175,7 @@ def to_enaible_json(report: CoverageReport) -> dict[str, Any]:
     - Individual files without runtime coverage data are explicitly marked `status="unmeasured"`,
       never fabricated with fake static percentages.
     """
-    is_runtime = report.mode == "runtime"
+    is_runtime = report.mode in {"runtime", "hybrid"}
     summary = report.summary
 
     summary_payload: dict[str, Any] = {
@@ -364,6 +364,7 @@ def to_enaible_json(report: CoverageReport) -> dict[str, Any]:
         "mode": report.mode,
         "source_format": report.source_format,
         "artifacts": list(report.artifacts),
+        "warnings": list(report.warnings),
         "summary": summary_payload,
         "modules": modules_payload,
         "files": files_payload,
@@ -374,10 +375,12 @@ def to_enaible_json(report: CoverageReport) -> dict[str, Any]:
 
 def format_summary_table(report: CoverageReport) -> str:
     """Format a Coverlet-style ASCII summary table."""
-    if report.mode != "runtime":
+    if report.mode not in {"runtime", "hybrid"}:
         lines = [
-            "Mode: unmeasured (no runtime coverage artifacts found)",
+            f"Mode: {report.mode} (no runtime coverage artifacts found)",
         ]
+        if report.warnings:
+            lines.extend(f"Warning: {w}" for w in report.warnings)
         if report.repository_analysis is not None:
             ra = report.repository_analysis
             exec_prod = [f for f in ra.files if f.surface_kind == "executable"]

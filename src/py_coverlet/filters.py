@@ -452,6 +452,7 @@ def apply_settings(
         artifacts=report.artifacts,
         settings=settings,
         repository_analysis=report.repository_analysis,
+        warnings=report.warnings,
         timestamp=report.timestamp,
         version=report.version,
     )

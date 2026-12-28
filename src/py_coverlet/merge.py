@@ -158,12 +158,18 @@ def merge_reports(
     Unions hits per module, file, class, method, line, and branch point across all
     input reports, then optionally applies `CoverletSettings` filters and thresholds.
     """
-    runtime_reports = [r for r in reports if r.mode == "runtime"]
+    runtime_reports = [r for r in reports if r.mode in {"runtime", "hybrid"}]
+    all_warnings: list[str] = []
+    for rep in reports:
+        for w in rep.warnings:
+            if w not in all_warnings:
+                all_warnings.append(w)
     if not runtime_reports:
         return CoverageReport(
             mode="unmeasured",
             source_format="unmeasured",
             settings=settings,
+            warnings=tuple(all_warnings),
         )
 
     merged_modules: dict[str, ModuleCoverage] = {}
@@ -206,6 +212,7 @@ def merge_reports(
         sources=tuple(all_sources),
         modules=merged_modules,
         artifacts=tuple(all_artifacts),
+        warnings=tuple(all_warnings),
         timestamp=latest_ts,
         version=version,
     )

@@ -22,6 +22,7 @@ from py_coverlet.models import (
     ThresholdStat,
 )
 from py_coverlet.parsers import parse_coverage_file, parse_runsettings
+from py_coverlet.runner import DEFAULT_TEST_TIMEOUT_SECONDS
 from py_coverlet.serializers import (
     format_summary_table,
     to_cobertura_xml,
@@ -164,6 +165,17 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_analyze.add_argument("--runsettings", help="Optional .runsettings file.")
     p_analyze.add_argument(
+        "--run-tests",
+        action="store_true",
+        help='Opt-in: run `dotnet test --collect:"XPlat Code Coverage"` into a temporary results directory.',
+    )
+    p_analyze.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TEST_TIMEOUT_SECONDS,
+        help=f"Timeout in seconds for --run-tests (default: {int(DEFAULT_TEST_TIMEOUT_SECONDS)}).",
+    )
+    p_analyze.add_argument(
         "--format",
         choices=("table", "json", "enaible", "cobertura"),
         default="table",
@@ -241,6 +253,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.repo_root,
                 artifacts=args.artifacts,
                 runsettings=args.runsettings,
+                run_tests=args.run_tests,
+                timeout_seconds=args.timeout,
             )
             _write_output(_render_report(report, args.format), args.output)
             return 0
