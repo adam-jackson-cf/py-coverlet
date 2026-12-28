@@ -6,7 +6,7 @@ import os
 import re
 from pathlib import Path
 
-from py_coverlet.xml_safety import read_text_utf8_sig
+from py_coverlet.xml_safety import read_xml_text
 
 _GUID_DIR_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -73,6 +73,17 @@ def _safe_mtime_ns(path: Path) -> int:
         return 0
 
 
+def _is_contained_regular_file(path: Path, resolved_root: Path) -> bool:
+    """Return True iff `path` is a non-symlink regular file strictly inside `resolved_root`."""
+    try:
+        if path.is_symlink():
+            return False
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return False
+    return resolved.is_file() and resolved.is_relative_to(resolved_root)
+
+
 def discover_test_results(
     repo_root: Path | str,
     *,
@@ -83,6 +94,8 @@ def discover_test_results(
     For `<test-proj>/TestResults/<guid>/coverage.*`, selects ONLY the newest `<guid>`
     directory by mtime per `TestResults` parent (never alphabetically by GUID!), then
     picks one canonical artifact per run so multi-format runs are not double-counted.
+    Symlinked directories and symlinked artifact files are skipped prior to priority/mtime
+    ranking so external targets cannot be stat()'d or shadow real artifacts.
     """
     root = Path(repo_root).resolve()
     if not root.is_dir():
@@ -92,13 +105,20 @@ def discover_test_results(
     guid_runs: dict[Path, dict[Path, list[Path]]] = {}
     standalone_artifacts: list[Path] = []
 
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(
-            d for d in dirnames if d.lower() not in _SKIP_DIRS and not d.startswith(".repo-")
-        )
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         current = Path(dirpath)
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d.lower() not in _SKIP_DIRS
+            and not d.startswith(".repo-")
+            and not (current / d).is_symlink()
+        )
         artifacts_here = [
-            current / fname for fname in sorted(filenames) if _is_known_artifact_name(fname)
+            current / fname
+            for fname in sorted(filenames)
+            if _is_known_artifact_name(fname)
+            and _is_contained_regular_file(current / fname, root)
         ]
         if not artifacts_here:
             continue
@@ -167,16 +187,22 @@ def discover_runsettings(repo_root: Path | str) -> list[Path]:
     coverlet_configs: list[Path] = []
     other_configs: list[Path] = []
 
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(
-            d for d in dirnames if d.lower() not in _SKIP_DIRS and not d.startswith(".repo-")
-        )
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         current = Path(dirpath)
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d.lower() not in _SKIP_DIRS
+            and not d.startswith(".repo-")
+            and not (current / d).is_symlink()
+        )
         for fname in sorted(filenames):
             if not fname.lower().endswith(".runsettings"):
                 continue
             path = current / fname
-            text = read_text_utf8_sig(path)
+            if not _is_contained_regular_file(path, root):
+                continue
+            text = read_xml_text(path)
             lowered = text.lower()
             if "xplat code coverage" in lowered or "coverlet" in lowered:
                 coverlet_configs.append(path)

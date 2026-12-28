@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -26,10 +27,16 @@ def _parse_int(value: str | None, default: int = 0) -> int:
         return default
     try:
         return int(value)
-    except ValueError:
+    except (ValueError, OverflowError, TypeError):
         try:
-            return int(float(value))
-        except ValueError:
+            fval = float(value)
+        except (ValueError, OverflowError, TypeError):
+            return default
+        if not math.isfinite(fval):
+            return default
+        try:
+            return int(fval)
+        except (ValueError, OverflowError):
             return default
 
 
@@ -43,10 +50,12 @@ def _parse_line_elements(
     for child in lines_el:
         if local_tag(child.tag) != "line":
             continue
-        number = _parse_int(child.attrib.get("number"), -1)
-        if number < 0:
+        number = _parse_int(child.attrib.get("number"), 0)
+        if number < 1:
             continue
-        hits = _parse_int(child.attrib.get("hits"), 0)
+        hits = _parse_int(child.attrib.get("hits"), -1)
+        if hits < 0:
+            continue
         lines[number] = lines.get(number, 0) + hits
 
         is_branch = child.attrib.get("branch", "false").strip().lower() == "true"
@@ -104,15 +113,13 @@ def _merge_line_branch_totals(
             dst[ln] = (cov, tot)
 
 
-def parse_cobertura_xml(
-    xml_text: str,
+def _parse_cobertura_root(
+    root: ET.Element,
     *,
     source_name: str = "<memory>",
     repo_root: Path | None = None,
     known_files: set[str] | None = None,
 ) -> CoverageReport:
-    """Parse a Cobertura XML string into a `CoverageReport`."""
-    root = parse_xml_string(xml_text, source=source_name)
     if local_tag(root.tag) != "coverage":
         raise ValueError(
             f"Expected <coverage> root element in Cobertura XML ({source_name}), got <{root.tag}>"
@@ -267,20 +274,34 @@ def parse_cobertura_xml(
     )
 
 
+def parse_cobertura_xml(
+    xml_text: str,
+    *,
+    source_name: str = "<memory>",
+    repo_root: Path | None = None,
+    known_files: set[str] | None = None,
+) -> CoverageReport:
+    """Parse a Cobertura XML string into a `CoverageReport`."""
+    root = parse_xml_string(xml_text, source=source_name)
+    return _parse_cobertura_root(
+        root,
+        source_name=source_name,
+        repo_root=repo_root,
+        known_files=known_files,
+    )
+
+
 def parse_cobertura(
     path: Path | str,
     *,
     repo_root: Path | None = None,
     known_files: set[str] | None = None,
 ) -> CoverageReport:
-    """Parse a Cobertura XML file into a `CoverageReport`."""
+    """Parse a Cobertura XML file (UTF-8 or UTF-16) in a single read into a `CoverageReport`."""
     file_path = Path(path)
-    # Use parse_xml_file to ensure utf-8-sig & entity safety via consistent path,
-    # or read text and delegate.
-    parse_xml_file(file_path)  # validates entity-safety on disk read
-    text = file_path.read_text(encoding="utf-8-sig", errors="replace")
-    return parse_cobertura_xml(
-        text,
+    root = parse_xml_file(file_path)
+    return _parse_cobertura_root(
+        root,
         source_name=str(file_path),
         repo_root=repo_root,
         known_files=known_files,

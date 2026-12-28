@@ -85,29 +85,47 @@ def _tail_match_repo_file(
     repo_root: Path,
     known_files: set[str] | None,
 ) -> str | None:
-    """Match a CI/foreign absolute path against files actually inside `repo_root`."""
-    parts = [p for p in candidate.strip("/").split("/") if p]
+    """Match a CI/foreign absolute path against files actually inside `repo_root`.
+
+    Never probes paths containing `..` or resolving outside `repo_root`.
+    """
+    parts = [p for p in candidate.strip("/").split("/") if p and p != "."]
     if not parts:
         return None
+    # Never include any `..` traversal component in probed suffixes.
+    start_idx = 0
+    for idx, part in enumerate(parts):
+        if part == "..":
+            start_idx = idx + 1
+    if start_idx >= len(parts):
+        return None
+    safe_parts = parts[start_idx:]
+
     if known_files is not None:
         # Try longest suffix first (most specific path match).
-        lower_map: dict[str, str] | None = None
-        for idx in range(len(parts)):
-            suffix = "/".join(parts[idx:])
+        for idx in range(len(safe_parts)):
+            suffix = "/".join(safe_parts[idx:])
             if suffix in known_files:
                 return suffix
         # Case-insensitive fallback (Windows artifacts on POSIX hosts).
         lower_map = {p.lower(): p for p in known_files}
-        for idx in range(len(parts)):
-            suffix_lower = "/".join(parts[idx:]).lower()
+        for idx in range(len(safe_parts)):
+            suffix_lower = "/".join(safe_parts[idx:]).lower()
             if suffix_lower in lower_map:
                 return lower_map[suffix_lower]
         return None
 
-    for idx in range(len(parts)):
-        suffix = "/".join(parts[idx:])
+    resolved_root = repo_root.resolve()
+    for idx in range(len(safe_parts)):
+        suffix = "/".join(safe_parts[idx:])
         probe = repo_root / PurePosixPath(suffix)
-        if probe.is_file():
+        try:
+            if probe.is_symlink():
+                continue
+            resolved_probe = probe.resolve(strict=True)
+        except OSError:
+            continue
+        if resolved_probe.is_file() and resolved_probe.is_relative_to(resolved_root):
             return suffix
     return None
 

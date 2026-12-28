@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,27 @@ def _is_auto_prop_name(method_name: str, line_count: int) -> bool:
     # Coverlet JSON method names look like: "System.String SampleLib.Calculator::get_Name()"
     short = method_name.rsplit("::", 1)[-1]
     return short.startswith(("get_", "set_"))
+
+
+def _parse_strict_int(value: Any, *, allow_string: bool = False) -> int | None:
+    """Parse an integer strictly, rejecting booleans, NaN/Infinity, and non-integral floats."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return None
+        try:
+            return int(value)
+        except (ValueError, OverflowError):
+            return None
+    if allow_string and isinstance(value, str):
+        try:
+            return int(value.strip())
+        except (ValueError, OverflowError):
+            return None
+    return None
 
 
 def parse_coverlet_json_text(
@@ -87,10 +109,14 @@ def parse_coverlet_json_text(
                     m_lines: dict[int, int] = {}
                     if isinstance(lines_raw, dict):
                         for ln_str, hits_val in lines_raw.items():
-                            try:
-                                ln_int = int(ln_str)
-                                hits_int = int(hits_val)
-                            except (TypeError, ValueError):
+                            ln_int = _parse_strict_int(ln_str, allow_string=True)
+                            hits_int = _parse_strict_int(hits_val)
+                            if (
+                                ln_int is None
+                                or ln_int < 1
+                                or hits_int is None
+                                or hits_int < 0
+                            ):
                                 continue
                             m_lines[ln_int] = m_lines.get(ln_int, 0) + hits_int
 
@@ -99,22 +125,33 @@ def parse_coverlet_json_text(
                         for b_item in branches_raw:
                             if not isinstance(b_item, dict):
                                 continue
-                            try:
-                                b_line = int(b_item.get("Line", -1))
-                                if b_line < 0:
-                                    continue
-                                m_branches.append(
-                                    BranchPoint(
-                                        line=b_line,
-                                        offset=int(b_item.get("Offset", 0)),
-                                        end_offset=int(b_item.get("EndOffset", 0)),
-                                        path=int(b_item.get("Path", 0)),
-                                        ordinal=int(b_item.get("Ordinal", 0)),
-                                        hits=int(b_item.get("Hits", 0)),
-                                    )
-                                )
-                            except (TypeError, ValueError):
+                            b_line = _parse_strict_int(b_item.get("Line"))
+                            b_hits = _parse_strict_int(b_item.get("Hits", 0))
+                            b_offset = _parse_strict_int(b_item.get("Offset", 0))
+                            b_end_offset = _parse_strict_int(b_item.get("EndOffset", 0))
+                            b_path = _parse_strict_int(b_item.get("Path", 0))
+                            b_ordinal = _parse_strict_int(b_item.get("Ordinal", 0))
+                            if (
+                                b_line is None
+                                or b_line < 1
+                                or b_hits is None
+                                or b_hits < 0
+                                or b_offset is None
+                                or b_end_offset is None
+                                or b_path is None
+                                or b_ordinal is None
+                            ):
                                 continue
+                            m_branches.append(
+                                BranchPoint(
+                                    line=b_line,
+                                    offset=b_offset,
+                                    end_offset=b_end_offset,
+                                    path=b_path,
+                                    ordinal=b_ordinal,
+                                    hits=b_hits,
+                                )
+                            )
 
                     meth_obj = MethodCoverage(
                         name=meth_name,

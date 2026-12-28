@@ -5,6 +5,14 @@ All notable changes to `py-coverlet` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-28
+
+### Fixed
+- **Non-finite / overflow safety:** Guarded `OverflowError`, `NaN`, and `Infinity` across `_parse_int` in Cobertura, OpenCover, LCOV, Coverlet JSON, and `.runsettings` threshold parsing.
+- **Strict integer & non-negative validation:** Rejected booleans (`True`/`False`), non-positive line numbers (`<= 0`), and negative hit/visit counts (`< 0`) across Coverlet JSON, Cobertura, OpenCover, and LCOV so corrupted negative counters cannot cancel positive hits across merged classes/methods.
+- **XML parser hardening & single-read Cobertura:** Added native UTF-16 LE/BE XML support (matching `.NET XmlWriter` output), installed expat-level `StartDoctypeDeclHandler`/`EntityDeclHandler`/`UnparsedEntityDeclHandler`/`ExternalEntityRefHandler` DTD blockers in `xml_safety.py`, and removed the redundant double read in `parse_cobertura`.
+- **Path containment & symlink safety:** Prevented `..` traversal and symlink escapes in `_tail_match_repo_file`, and skipped symlinked directories and artifact files in `discover_test_results` / `discover_runsettings` prior to priority and mtime ranking.
+
 ## [0.1.0] - 2026-12-27
 
 ### Added

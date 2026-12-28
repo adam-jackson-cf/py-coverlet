@@ -62,7 +62,7 @@ from py_coverlet.serializers import (
 )
 from py_coverlet.xml_safety import UnsafeXmlError
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "DEFAULT_EXCLUDE_BY_ATTRIBUTE",

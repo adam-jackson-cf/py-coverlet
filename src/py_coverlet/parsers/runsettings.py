@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -13,7 +14,7 @@ from py_coverlet.models import (
     ThresholdMetric,
     ThresholdStat,
 )
-from py_coverlet.xml_safety import local_tag, parse_xml_string
+from py_coverlet.xml_safety import local_tag, parse_xml_file, parse_xml_string
 
 _VALID_THRESHOLD_METRICS: frozenset[str] = frozenset({"line", "branch", "method"})
 _VALID_THRESHOLD_STATS: frozenset[str] = frozenset({"minimum", "total", "average"})
@@ -48,15 +49,20 @@ def _normalize_attr_name(name: str) -> str:
     return cleaned
 
 
+def _parse_finite_float(raw: str) -> float | None:
+    try:
+        val = float(raw)
+    except (ValueError, OverflowError):
+        return None
+    return val if math.isfinite(val) else None
+
+
 def _parse_threshold(raw: str | None) -> tuple[float | None, dict[str, float]]:
     if not raw or not raw.strip():
         return None, {}
     parts = _split_list(raw)
     if len(parts) == 1 and "=" not in parts[0]:
-        try:
-            return float(parts[0]), {}
-        except ValueError:
-            return None, {}
+        return _parse_finite_float(parts[0]), {}
     by_type: dict[str, float] = {}
     scalar: float | None = None
     for part in parts:
@@ -64,15 +70,13 @@ def _parse_threshold(raw: str | None) -> tuple[float | None, dict[str, float]]:
             k, v = part.split("=", 1)
             key = k.strip().lower()
             if key in _VALID_THRESHOLD_METRICS:
-                try:
-                    by_type[key] = float(v.strip())
-                except ValueError:
-                    continue
+                parsed = _parse_finite_float(v.strip())
+                if parsed is not None:
+                    by_type[key] = parsed
         else:
-            try:
-                scalar = float(part)
-            except ValueError:
-                continue
+            parsed = _parse_finite_float(part)
+            if parsed is not None:
+                scalar = parsed
     return scalar, by_type
 
 
@@ -90,13 +94,11 @@ def _find_coverlet_config(root: ET.Element) -> ET.Element | None:
     return None
 
 
-def parse_runsettings_xml(
-    xml_text: str,
+def _parse_runsettings_root(
+    root: ET.Element,
     *,
     source_name: str | None = None,
 ) -> CoverletSettings:
-    """Parse `.runsettings` XML text into `CoverletSettings`."""
-    root = parse_xml_string(xml_text, source=source_name or "<memory>")
     if local_tag(root.tag) != "RunSettings":
         raise ValueError(
             f"Expected <RunSettings> root element in {source_name or '<memory>'}, got <{root.tag}>"
@@ -178,8 +180,18 @@ def parse_runsettings_xml(
     )
 
 
+def parse_runsettings_xml(
+    xml_text: str,
+    *,
+    source_name: str | None = None,
+) -> CoverletSettings:
+    """Parse `.runsettings` XML text into `CoverletSettings`."""
+    root = parse_xml_string(xml_text, source=source_name or "<memory>")
+    return _parse_runsettings_root(root, source_name=source_name)
+
+
 def parse_runsettings(path: Path | str) -> CoverletSettings:
-    """Parse a `.runsettings` / `coverletArgs.runsettings` file with `utf-8-sig`."""
+    """Parse a `.runsettings` / `coverletArgs.runsettings` file (UTF-8 or UTF-16) in one read."""
     file_path = Path(path)
-    text = file_path.read_text(encoding="utf-8-sig", errors="replace")
-    return parse_runsettings_xml(text, source_name=str(file_path))
+    root = parse_xml_file(file_path)
+    return _parse_runsettings_root(root, source_name=str(file_path))

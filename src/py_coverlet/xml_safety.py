@@ -5,12 +5,33 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import NoReturn
+from xml.parsers import expat
 
 _FORBIDDEN_XML_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_XML_ENCODING_DECL_RE = re.compile(
+    r'^(<\?xml\b[^>]*?\bencoding\s*=\s*)(["\'])([^"\']+)\2',
+    re.IGNORECASE,
+)
 
 
 class UnsafeXmlError(ValueError):
     """Raised when an XML payload contains forbidden DTD or ENTITY declarations."""
+
+
+def decode_xml_bytes(raw: bytes) -> str:
+    """Decode XML bytes cleanly, supporting UTF-16 LE/BE (with or without BOM) and UTF-8."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    # BOM-less UTF-16 heuristic (e.g. .NET XmlWriter emitting UTF-16LE/BE XML)
+    if len(raw) >= 4:
+        if raw[:2] in {b"<\x00", b"\r\x00", b"\n\x00", b" \x00"} and raw[1] == 0:
+            return raw.decode("utf-16-le", errors="replace")
+        if raw[:2] in {b"\x00<", b"\x00\r", b"\x00\n", b"\x00 "} and raw[0] == 0:
+            return raw.decode("utf-16-be", errors="replace")
+    return raw.decode("utf-8-sig", errors="replace")
 
 
 def read_text_utf8_sig(path: Path) -> str:
@@ -18,22 +39,85 @@ def read_text_utf8_sig(path: Path) -> str:
     return path.read_text(encoding="utf-8-sig", errors="replace")
 
 
+def read_xml_text(path: Path) -> str:
+    """Read an XML file as text, decoding UTF-16 LE/BE or UTF-8 cleanly."""
+    return decode_xml_bytes(path.read_bytes())
+
+
+def _parse_with_hardened_expat(payload: bytes | str, *, source: str) -> ET.Element:
+    """Parse XML bytes or str via expat with DTD/ENTITY/ExternalEntity blockers installed."""
+    builder = ET.TreeBuilder()
+    parser = expat.ParserCreate(namespace_separator="}")
+    parser.buffer_text = True
+
+    def _forbid_dtd(*_args: object, **_kwargs: object) -> NoReturn:
+        raise UnsafeXmlError(
+            f"Refusing to parse XML with DTD/ENTITY declaration in {source}"
+        )
+
+    parser.StartDoctypeDeclHandler = _forbid_dtd
+    parser.EntityDeclHandler = _forbid_dtd
+    parser.UnparsedEntityDeclHandler = _forbid_dtd
+    parser.ExternalEntityRefHandler = _forbid_dtd
+
+    def _clark(name: str) -> str:
+        if "}" in name:
+            ns, local = name.rsplit("}", 1)
+            return f"{{{ns}}}{local}"
+        return name
+
+    def _start(tag: str, attrs: dict[str, str]) -> None:
+        clean_attrs = {_clark(k): v for k, v in attrs.items()}
+        builder.start(_clark(tag), clean_attrs)
+
+    def _end(tag: str) -> None:
+        builder.end(_clark(tag))
+
+    parser.StartElementHandler = _start
+    parser.EndElementHandler = _end
+    parser.CharacterDataHandler = builder.data
+
+    try:
+        parser.Parse(payload, True)
+    except UnsafeXmlError:
+        raise
+    except expat.ExpatError as exc:
+        raise ValueError(f"Malformed XML in {source}: {exc}") from exc
+
+    return builder.close()
+
+
+def parse_xml_bytes(raw: bytes, *, source: str = "<memory>") -> ET.Element:
+    """Parse XML bytes safely (UTF-8, UTF-16 LE/BE) with expat DTD/ENTITY rejection."""
+    decoded_preview = decode_xml_bytes(raw)
+    if _FORBIDDEN_XML_RE.search(decoded_preview):
+        raise UnsafeXmlError(
+            f"Refusing to parse XML with DTD/ENTITY declaration in {source}"
+        )
+    # Feed raw bytes directly to expat so UTF-16/UTF-8 BOMs and encoding declarations match natively.
+    return _parse_with_hardened_expat(raw, source=source)
+
+
 def parse_xml_string(xml_text: str, *, source: str = "<memory>") -> ET.Element:
-    """Parse XML safely, rejecting DOCTYPE and ENTITY declarations."""
+    """Parse an XML string safely, rejecting DTD and ENTITY declarations at the expat layer."""
     cleaned = xml_text.lstrip("\ufeff")
     if _FORBIDDEN_XML_RE.search(cleaned):
         raise UnsafeXmlError(
             f"Refusing to parse XML with DTD/ENTITY declaration in {source}"
         )
-    try:
-        return ET.fromstring(cleaned)
-    except ET.ParseError as exc:
-        raise ValueError(f"Malformed XML in {source}: {exc}") from exc
+    # When callers pass an already-decoded Python str that still declares `encoding="utf-16"`,
+    # expat encodes Python str inputs as UTF-8 internally; normalize the declaration to utf-8.
+    stripped = cleaned.lstrip()
+    if stripped.startswith("<?xml"):
+        m = _XML_ENCODING_DECL_RE.match(stripped)
+        if m and m.group(3).lower().startswith("utf-16"):
+            cleaned = _XML_ENCODING_DECL_RE.sub(r'\1"utf-8"', stripped, count=1)
+    return _parse_with_hardened_expat(cleaned, source=source)
 
 
 def parse_xml_file(path: Path) -> ET.Element:
-    """Read and safely parse an XML file using `utf-8-sig`."""
-    return parse_xml_string(read_text_utf8_sig(path), source=str(path))
+    """Read an XML file once and parse safely (UTF-8 and UTF-16 LE/BE) with expat DTD blocking."""
+    return parse_xml_bytes(path.read_bytes(), source=str(path))
 
 
 def local_tag(tag: str) -> str:

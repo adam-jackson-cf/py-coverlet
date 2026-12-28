@@ -17,7 +17,7 @@ from py_coverlet.paths import normalize_coverage_path
 def _parse_int(value: str, default: int = 0) -> int:
     try:
         return int(value.strip())
-    except ValueError:
+    except (ValueError, OverflowError):
         return default
 
 
@@ -81,19 +81,19 @@ def parse_lcov_text(
         elif prefix == "DA":
             parts = payload.split(",")
             if len(parts) >= 2:
-                ln = _parse_int(parts[0], -1)
-                hits = _parse_int(parts[1], 0)
-                if ln >= 0:
+                ln = _parse_int(parts[0], 0)
+                hits = _parse_int(parts[1], -1)
+                if ln >= 1 and hits >= 0:
                     current_file.lines[ln] = current_file.lines.get(ln, 0) + hits
         elif prefix == "BRDA":
             parts = payload.split(",")
             if len(parts) >= 4:
-                ln = _parse_int(parts[0], -1)
+                ln = _parse_int(parts[0], 0)
                 block = _parse_int(parts[1], 0)
                 branch_idx = _parse_int(parts[2], 0)
                 taken_raw = parts[3].strip()
-                hits = 0 if taken_raw in {"-", ""} else _parse_int(taken_raw, 0)
-                if ln >= 0:
+                hits = 0 if taken_raw in {"-", ""} else _parse_int(taken_raw, -1)
+                if ln >= 1 and hits >= 0:
                     current_file.branches.append(
                         BranchPoint(
                             line=ln,
@@ -111,9 +111,9 @@ def parse_lcov_text(
         elif prefix == "FNDA":
             parts = payload.split(",", 1)
             if len(parts) == 2:
-                hits = _parse_int(parts[0], 0)
+                hits = _parse_int(parts[0], -1)
                 fname = parts[1].strip()
-                if fname:
+                if fname and hits >= 0:
                     fn_hits[fname] = fn_hits.get(fname, 0) + hits
 
     _flush_file()

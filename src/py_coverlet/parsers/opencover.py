@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from py_coverlet.models import (
@@ -13,7 +15,7 @@ from py_coverlet.models import (
     ModuleCoverage,
 )
 from py_coverlet.paths import normalize_coverage_path
-from py_coverlet.xml_safety import local_tag, parse_xml_string
+from py_coverlet.xml_safety import local_tag, parse_xml_file, parse_xml_string
 
 
 def _parse_int(value: str | None, default: int = 0) -> int:
@@ -21,10 +23,16 @@ def _parse_int(value: str | None, default: int = 0) -> int:
         return default
     try:
         return int(value)
-    except ValueError:
+    except (ValueError, OverflowError, TypeError):
         try:
-            return int(float(value))
-        except ValueError:
+            fval = float(value)
+        except (ValueError, OverflowError, TypeError):
+            return default
+        if not math.isfinite(fval):
+            return default
+        try:
+            return int(fval)
+        except (ValueError, OverflowError):
             return default
 
 
@@ -36,15 +44,13 @@ def _normalize_module_name(name: str) -> str:
     return cleaned or "default"
 
 
-def parse_opencover_xml(
-    xml_text: str,
+def _parse_opencover_root(
+    root: ET.Element,
     *,
     source_name: str = "<memory>",
     repo_root: Path | None = None,
     known_files: set[str] | None = None,
 ) -> CoverageReport:
-    """Parse an OpenCover XML string into a `CoverageReport`."""
-    root = parse_xml_string(xml_text, source=source_name)
     if local_tag(root.tag) != "CoverageSession":
         raise ValueError(
             f"Expected <CoverageSession> root in OpenCover XML ({source_name}), got <{root.tag}>"
@@ -130,10 +136,12 @@ def parse_opencover_xml(
                             for sp in mchild:
                                 if local_tag(sp.tag) != "SequencePoint":
                                     continue
-                                line = _parse_int(sp.attrib.get("sl"), -1)
-                                if line < 0:
+                                line = _parse_int(sp.attrib.get("sl"), 0)
+                                if line < 1:
                                     continue
-                                vc = _parse_int(sp.attrib.get("vc"), 0)
+                                vc = _parse_int(sp.attrib.get("vc"), -1)
+                                if vc < 0:
+                                    continue
                                 fid = sp.attrib.get("fileid", "").strip() or m_file_uid
                                 f_lines = seq_by_file.setdefault(fid, {})
                                 f_lines[line] = f_lines.get(line, 0) + vc
@@ -141,10 +149,12 @@ def parse_opencover_xml(
                             for bp in mchild:
                                 if local_tag(bp.tag) != "BranchPoint":
                                     continue
-                                line = _parse_int(bp.attrib.get("sl"), -1)
-                                if line < 0:
+                                line = _parse_int(bp.attrib.get("sl"), 0)
+                                if line < 1:
                                     continue
-                                vc = _parse_int(bp.attrib.get("vc"), 0)
+                                vc = _parse_int(bp.attrib.get("vc"), -1)
+                                if vc < 0:
+                                    continue
                                 offset = _parse_int(bp.attrib.get("offset"), 0)
                                 end_offset = _parse_int(bp.attrib.get("offsetend"), 0)
                                 path_idx = _parse_int(bp.attrib.get("path"), 0)
@@ -219,17 +229,34 @@ def parse_opencover_xml(
     )
 
 
+def parse_opencover_xml(
+    xml_text: str,
+    *,
+    source_name: str = "<memory>",
+    repo_root: Path | None = None,
+    known_files: set[str] | None = None,
+) -> CoverageReport:
+    """Parse an OpenCover XML string into a `CoverageReport`."""
+    root = parse_xml_string(xml_text, source=source_name)
+    return _parse_opencover_root(
+        root,
+        source_name=source_name,
+        repo_root=repo_root,
+        known_files=known_files,
+    )
+
+
 def parse_opencover(
     path: Path | str,
     *,
     repo_root: Path | None = None,
     known_files: set[str] | None = None,
 ) -> CoverageReport:
-    """Parse an OpenCover XML file into a `CoverageReport`."""
+    """Parse an OpenCover XML file (UTF-8 or UTF-16) in a single read into a `CoverageReport`."""
     file_path = Path(path)
-    text = file_path.read_text(encoding="utf-8-sig", errors="replace")
-    return parse_opencover_xml(
-        text,
+    root = parse_xml_file(file_path)
+    return _parse_opencover_root(
+        root,
         source_name=str(file_path),
         repo_root=repo_root,
         known_files=known_files,
